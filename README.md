@@ -4,11 +4,11 @@
 
 ## 核心能力
 
-1. **三角色 Worktree 隔离协作**：
-   - 主会话与用户确认「任务详情」与「如何验证的详情」；
-   - 在工作区右侧 `RSI 面板` 一键创建两个 git worktree 隔离工作区及命名会话 `worker`、`verifier`（默认继承主会话模型，可按角色单独覆盖）；
-   - 自动写入双侧 `task.md`（含对端真实 Agent ID / Worktree 路径 / 分支）并更新对应目录 `CLAUDE.md` 的任务文件位置；
-   - 主会话修改任务后一键同步刷新双方 `task.md` 并通知双方重读。
+1. **主会话驱动的三角色 Worktree 隔离协作**：
+   - 在项目安装 `CLAUDE.md` 后，直接在**项目主会话的对话**中与 AI 反复讨论并敲定「精确的任务详情」和「如何验证的详情」；
+   - 用户确认后，**主会话自动调用内置的 `rsi-workflow` MCP 工具（`rsi_launch_workflow`）**，在 Paseo 中创建两个 git worktree 隔离工作区及命名会话 `worker`、`verifier`（默认继承主会话模型，可按角色覆盖）；
+   - 自动写入双侧 `task.md`（含三方真实 Agent ID / Worktree 路径 / 分支）并同步更新双侧 `CLAUDE.md` 中的任务文件位置；
+   - 后续主会话中修正任务或验收标准后，**主会话自动调用 `rsi_refresh_task`** 同步刷新双方 `task.md` 并通知双方重读；工作区 `RSI 面板` 负责实时展示状态、会话跳转与可选手动兜底。
 2. **多项目共享原子 LLM Wiki MCP（参考 Karpathy LLM Wiki）**：
    - 默认存储于 `~/.rsi-wiki`（可在设置页修改），通过插件后台启动本地 Streamable HTTP MCP 并自动注入会话，同时提供 `npm run mcp:stdio` 供外部工具直连；
    - **严格四段式卡片**：问题、解决方案（必须引用 `wiki/skills/<slug>/SKILL.md`，缺失可同事务自动生成）、效果（必须引用真实本机文件并按 SHA-256 归档到 `wiki/assets/sha256/`）、证据（同上）；

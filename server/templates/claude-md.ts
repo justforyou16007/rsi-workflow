@@ -5,7 +5,7 @@ export const RSI_CLAUDE_SIGNATURE = "# rsi workflow指南";
 export function formatTaskPathBlock(taskFilePath?: string | null): string {
   const line = taskFilePath
     ? `当前任务文件位置：\`${taskFilePath}\``
-    : "当前任务文件位置：尚未初始化（请在 Paseo 前端 RSI Workflow 面板创建 worker / verifier 工作区）";
+    : "当前任务文件位置：尚未初始化（在主会话与用户确认任务和验证目标后，由主会话调用 `rsi_launch_workflow` 自动创建 worker / verifier 工作区并写入对应 `task.md`）";
   return [TASK_PATH_START_MARKER, line, TASK_PATH_END_MARKER].join("\n");
 }
 
@@ -19,10 +19,14 @@ export function renderRsiClaudeMd(taskFilePath?: string | null): string {
     "",
     "本仓库采用基于 Paseo 的三角色协作工作流：`主会话（与人交流） <--- worker（交付任务产出） ---> verifier（验证任务产出）`。`worker` 与 `verifier` 运行在各自独立的 git worktree 工作区中，会话名分别为 `worker` 与 `verifier`。",
     "",
-    "1. **需求确认与任务下发（主会话 <-> 人类）**",
-    "   - 主会话与用户沟通并确认两件事：**任务详情**与**如何验证的详情**。",
-    "   - 确认后在 Paseo 前端 RSI Workflow 面板创建 `worker` 与 `verifier` 两个隔离的 worktree 工作区和会话；插件自动将角色与任务详情写入各自工作目录的 `task.md`，并更新对应目录 `CLAUDE.md` 顶部的 `task.md` 位置。",
-    "   - 后续主会话若刷新任务详情或验收标准，通过面板同步刷新两个角色的 `task.md`；`worker` 与 `verifier` 收到刷新通知后必须先重读最新 `task.md` 再继续执行。",
+    "1. **需求确认与自动下发（主会话 <-> 人类）**",
+    "   - **主会话**负责在对话中与用户充分讨论、澄清并反复修正两项内容：**精确的任务详情**（目标、范围、约束、交付物）与**精确的验证目标**（验证步骤、数据/命令、通过门槛、必须产出的本机效果与证据文件）。",
+    "   - **严禁未经用户明确确认就启动任务**。当用户在对话中明确确认任务详情与验证目标后，**主会话直接调用内置的 `rsi-workflow` MCP 工具 `rsi_launch_workflow`**（自动传入完整的 `taskTitle`、`taskDetails`、`verificationDetails`），由插件在 Paseo 中自动完成：",
+    "     1. 为 `worker` 与 `verifier` 分别创建独立的 git worktree 工作区及命名会话；",
+    "     2. 将各自角色信息、三方真实会话 ID、任务详情和验证目标写入各自工作目录的 `task.md`；",
+    "     3. 更新两个 worktree 下 `CLAUDE.md` 顶部的 `task.md` 路径并启动双方执行。",
+    "   - 后续若用户在主会话中补充或修正了任务详情或验证标准，确认后**主会话直接调用 `rsi_refresh_task`**，插件会自动同步刷新 `worker` 与 `verifier` 两侧的 `task.md`（版本号递增）并通知双方先重读最新 `task.md` 再继续执行。主会话也可随时调用 `rsi_get_workflow_status` 查看当前工作流状态。",
+    "   - （主会话本身专注与人对齐需求、协调进度与做红线授权决策，不直接替代 `worker` 写代码交付或替代 `verifier` 做独立验收。）",
     "",
     "2. **执行与交付通知（worker -> verifier）**",
     "   - `worker` 严格以本工作目录 `task.md` 为唯一任务定义；动手前必须先按「角色工作约束 1」检索共享 `llm-wiki` 与互联网知识，独立子任务必须按「角色工作约束 2」交由 subagent 执行。",

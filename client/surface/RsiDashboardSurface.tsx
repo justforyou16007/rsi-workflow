@@ -258,13 +258,36 @@ export function RsiDashboardScreen({ theme, layout, navigation }: PluginScreenPr
       {/* TAB 1: WORKFLOWS */}
       {tab === "workflows" ? (
         <View style={{ gap: 12 }}>
+          <RsiCard theme={theme}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+              <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "700" }}>
+                RSI Workflow 使用说明
+              </Text>
+              <RsiBadge theme={theme} label="主会话自动驱动" tone="accent" />
+            </View>
+            <View style={{ gap: 5 }}>
+              <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
+                第 1 步（项目安装）：切换到「项目安装」标签页，将 RSI Workflow 的 `CLAUDE.md` 安装到目标项目（已有旧文件会自动备份为 `CLAUDE.md.bak`）。
+              </Text>
+              <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
+                第 2 步（主会话确认需求）：打开该项目并新建一个主会话，在对话中与 AI 反复讨论并敲定「精确的任务详情」和「如何验证的详情」。
+              </Text>
+              <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
+                第 3 步（自动启动协作）：你在聊天中确认后，主会话会自动调用 `rsi_launch_workflow` 创建隔离的 `worker` 和 `verifier` worktree 工作区并写入双方 `task.md` 与 `CLAUDE.md` 路径，无需手填表单。
+              </Text>
+              <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
+                第 4 步（修正与知识沉淀）：后续在主会话修改需求时，主会话会自动调用 `rsi_refresh_task` 同步刷新双方 `task.md`；`worker` 与 `verifier` 直接点对点通知并将知识沉淀至共享 LLM Wiki。
+              </Text>
+            </View>
+          </RsiCard>
+
           {runs.length === 0 ? (
             <RsiCard theme={theme}>
               <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600" }}>
                 暂无活跃的 RSI 工作流
               </Text>
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
-                请先在「项目安装」中给目标项目写入 CLAUDE.md，然后进入该项目的主会话工作区，打开右上角「RSI 面板」确认任务与验收详情并启动 Worker & Verifier。
+                完成上方第 1～3 步后，由主会话自动拉起的 `worker` 与 `verifier` 工作流会实时出现在这里，可一键跳转任意角色会话。
               </Text>
             </RsiCard>
           ) : (

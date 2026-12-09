@@ -147,16 +147,28 @@ export class ProjectInstaller {
 
   /**
    * Updates the `task.md` location block in a role worktree's CLAUDE.md.
-   * Preserves any user-added Redline entries if CLAUDE.md is already an RSI template.
+   * If the main project root already has an installed RSI CLAUDE.md (even if not yet
+   * committed to git when the worktree branched off), carries that content over first
+   * so user-added Redline items are preserved inside the worktree too.
    */
   async updateWorktreeClaudeTaskPath(
     worktreeDir: string,
     taskFilePath: string,
+    projectRootPath?: string,
   ): Promise<void> {
     const claudePath = path.join(worktreeDir, "CLAUDE.md");
     let existing: string | null = null;
     if (await exists(claudePath)) {
       existing = await readFile(claudePath, "utf8");
+    }
+    if ((!existing || !existing.includes(RSI_CLAUDE_SIGNATURE)) && projectRootPath) {
+      const rootClaudePath = path.join(projectRootPath, "CLAUDE.md");
+      if (await exists(rootClaudePath)) {
+        const rootContent = await readFile(rootClaudePath, "utf8");
+        if (rootContent.includes(RSI_CLAUDE_SIGNATURE)) {
+          existing = rootContent;
+        }
+      }
     }
     const updated = upsertTaskPathInClaudeMd(existing, taskFilePath);
     await atomicWriteFile(claudePath, updated);

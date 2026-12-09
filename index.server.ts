@@ -51,14 +51,22 @@ export default function contribute(server: PluginServerContext) {
   const organizer = new WikiOrganizerService(getStore, getSettings);
   const orchestrator = new WorkflowOrchestrator(workflowStore, projectInstaller, getSettings);
 
-  const mcpHost = new WikiMcpHttpHost(getStore, {
-    onCardInserted: async (info) => {
-      if (!latestPaseoApi) {
-        return;
-      }
-      await organizer.maybeAutoTrigger(latestPaseoApi, info);
+  const mcpHost = new WikiMcpHttpHost(
+    getStore,
+    {
+      onCardInserted: async (info) => {
+        if (!latestPaseoApi) {
+          return;
+        }
+        await organizer.maybeAutoTrigger(latestPaseoApi, info);
+      },
     },
-  });
+    {
+      getPaseo: () => latestPaseoApi,
+      orchestrator,
+      workflowStore,
+    },
+  );
 
   // Boot the shared LLM Wiki directory + HTTP MCP host using persisted settings.
   const boot = async () => {
@@ -89,6 +97,9 @@ export default function contribute(server: PluginServerContext) {
     mcpHost,
     organizer,
     getWikiRoot: () => getStore().rootDir,
+    onCapturePaseo: (paseo) => {
+      latestPaseoApi = paseo;
+    },
   });
 
   // Capture a live PaseoApi handle from lifecycle events too so auto-organize can run even before any RPC.

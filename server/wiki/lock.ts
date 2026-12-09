@@ -42,12 +42,24 @@ export async function atomicWriteFile(
     throw error;
   }
   await handle.close();
-  try {
-    await rename(tempPath, targetPath);
-  } catch (error) {
-    await rm(tempPath, { force: true }).catch(() => {});
-    throw error;
+  let lastRenameError: unknown;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      await rename(tempPath, targetPath);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      lastRenameError = error;
+      if ((code === "EPERM" || code === "EBUSY" || code === "EACCES") && attempt < 4) {
+        await sleep(20 * (attempt + 1));
+        continue;
+      }
+      await rm(tempPath, { force: true }).catch(() => {});
+      throw error;
+    }
   }
+  await rm(tempPath, { force: true }).catch(() => {});
+  throw lastRenameError;
 }
 
 export async function atomicWriteJson(targetPath: string, value: unknown): Promise<void> {

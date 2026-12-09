@@ -264,10 +264,15 @@ export class WorkflowOrchestrator {
     await Promise.all([
       atomicWriteFile(workerTaskPath, renderRoleTaskMd(run, "worker")),
       atomicWriteFile(verifierTaskPath, renderRoleTaskMd(run, "verifier")),
-      this.projectInstaller.updateWorktreeClaudeTaskPath(run.workerWorktreePath, workerTaskPath),
+      this.projectInstaller.updateWorktreeClaudeTaskPath(
+        run.workerWorktreePath,
+        workerTaskPath,
+        run.projectRootPath,
+      ),
       this.projectInstaller.updateWorktreeClaudeTaskPath(
         run.verifierWorktreePath,
         verifierTaskPath,
+        run.projectRootPath,
       ),
     ]);
   }
