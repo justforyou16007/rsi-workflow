@@ -3,12 +3,22 @@ import type { ServerPaseoApi } from "../paseo-types.js";
 import type { WikiMcpHttpHost } from "../wiki/mcp-http-server.js";
 import type { WikiOrganizerService } from "../wiki/organizer.js";
 
-function isRoleOrOrganizerTitle(title: string | null | undefined): boolean {
+const INTERNAL_WIKI_AGENT_TITLES = new Set([
+  "wiki-organizer",
+  "wiki-query-agent",
+  "wiki-ingest-agent",
+]);
+
+function isInternalWikiAgent(title: string | null | undefined): boolean {
+  return INTERNAL_WIKI_AGENT_TITLES.has((title ?? "").trim().toLowerCase());
+}
+
+function isNonMainRoleTitle(title: string | null | undefined): boolean {
   const normalized = (title ?? "").trim().toLowerCase();
   return (
     normalized === "worker" ||
     normalized === "verifier" ||
-    normalized === "wiki-organizer"
+    INTERNAL_WIKI_AGENT_TITLES.has(normalized)
   );
 }
 
@@ -24,9 +34,9 @@ export function registerLifecycleHooks(
   const unsubCreate = server.before("agent.create", ({ request }, ctx) => {
     deps.onCapturePaseo(ctx.paseo);
 
-    // Do not inject MCP servers into the internal wiki-organizer session itself
-    // (the organizer works directly on its isolated staging snapshot directory).
-    if ((request.config.title ?? "").trim().toLowerCase() === "wiki-organizer") {
+    // Internal Wiki agents (query / ingest / organize) operate directly on isolated
+    // snapshot directories and MUST NOT receive recursive llm-wiki or rsi-workflow MCPs.
+    if (isInternalWikiAgent(request.config.title)) {
       return request;
     }
 
@@ -44,10 +54,8 @@ export function registerLifecycleHooks(
       },
     } as NonNullable<typeof request.config.mcpServers>;
 
-    // Inject `rsi-workflow` orchestration MCP ONLY into main sessions (not worker/verifier/organizer),
-    // so the main session can directly launch worker+verifier and refresh task.md after confirming
-    // precise task & verification goals with the human in chat.
-    if (!isRoleOrOrganizerTitle(request.config.title)) {
+    // Inject `rsi-workflow` orchestration MCP ONLY into main sessions.
+    if (!isNonMainRoleTitle(request.config.title)) {
       const headers: Record<string, string> = {};
       if (request.config.cwd) {
         headers["X-RSI-Caller-Cwd"] = encodeURIComponent(request.config.cwd);

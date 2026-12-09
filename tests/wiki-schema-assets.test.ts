@@ -39,6 +39,7 @@ describe("SharedWikiStore schema validation, skill auto-generation, and asset ar
         effectFiles: [{ path: sampleEffectFile, description: "p99 benchmark" }],
         evidence: "Full integration test suite passed",
         evidenceFiles: [{ path: sampleEvidenceFile, description: "test log" }],
+        relations: [],
         relatedCards: [],
         mergedFrom: [],
       }),
@@ -74,6 +75,7 @@ describe("SharedWikiStore schema validation, skill auto-generation, and asset ar
         evidenceFiles: [
           { path: path.join(tmpDir, "does-not-exist.log"), description: "nonexistent" },
         ],
+        relations: [],
         relatedCards: [],
         mergedFrom: [],
       }),
@@ -107,6 +109,7 @@ describe("SharedWikiStore schema validation, skill auto-generation, and asset ar
       effectFiles: [{ path: sampleEffectFile, description: "Concurrency benchmark JSON" }],
       evidence: "All 50-process stress tests passed cleanly.",
       evidenceFiles: [{ path: sampleEvidenceFile, description: "Stress test execution log" }],
+      relations: [],
       relatedCards: [],
       mergedFrom: [],
     });
@@ -121,7 +124,8 @@ describe("SharedWikiStore schema validation, skill auto-generation, and asset ar
     );
     expect(skillContent).toContain("# Atomic Directory File Lock");
 
-    // Verify archived effect & evidence files exist inside wiki/assets/sha256/
+    // Verify archived effect & evidence files exist inside wiki/raw/assets/sha256/
+    expect(res.card.effectAssets[0].archivedRelPath).toMatch(/^raw\/assets\/sha256\//);
     const archivedEffectPath = path.join(wikiDir, res.card.effectAssets[0].archivedRelPath);
     const archivedEvidencePath = path.join(wikiDir, res.card.evidenceAssets[0].archivedRelPath);
     expect(await readFile(archivedEffectPath, "utf8")).toContain("latencyMs");

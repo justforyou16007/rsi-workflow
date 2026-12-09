@@ -3,6 +3,7 @@ import type { ServerPaseoApi } from "./server/paseo-types.js";
 import {
   getProjectInstallStatus,
   getWikiCardDetail,
+  getWikiConceptDetail,
   getWikiOverview,
   installToProject,
   launchWorkflow,
@@ -17,9 +18,15 @@ import { rsiSettings, rsiSettingsSchema, type RsiSettingsValues } from "./shared
 import { registerLifecycleHooks } from "./server/hooks/lifecycle.js";
 import { ProjectInstaller } from "./server/project/installer.js";
 import { WorkflowStore } from "./server/state/workflow-store.js";
+import { WikiAgentRunner } from "./server/wiki/agent-runner.js";
 import { WikiMcpHttpHost } from "./server/wiki/mcp-http-server.js";
 import { WikiOrganizerService } from "./server/wiki/organizer.js";
-import { computeMergeCandidates, SharedWikiStore } from "./server/wiki/store.js";
+import {
+  computeLintHints,
+  computeMergeCandidates,
+  countTotalRelations,
+  SharedWikiStore,
+} from "./server/wiki/store.js";
 import { WorkflowOrchestrator } from "./server/workflow/orchestrator.js";
 
 const DEFAULT_SETTINGS: RsiSettingsValues = rsiSettingsSchema.parse({});
@@ -48,6 +55,7 @@ export default function contribute(server: PluginServerContext) {
 
   const workflowStore = new WorkflowStore();
   const projectInstaller = new ProjectInstaller();
+  const wikiAgentRunner = new WikiAgentRunner(getStore, getSettings);
   const organizer = new WikiOrganizerService(getStore, getSettings);
   const orchestrator = new WorkflowOrchestrator(workflowStore, projectInstaller, getSettings);
 
@@ -65,6 +73,10 @@ export default function contribute(server: PluginServerContext) {
       getPaseo: () => latestPaseoApi,
       orchestrator,
       workflowStore,
+    },
+    {
+      getPaseo: () => latestPaseoApi,
+      agentRunner: wikiAgentRunner,
     },
   );
 
@@ -102,7 +114,6 @@ export default function contribute(server: PluginServerContext) {
     },
   });
 
-  // Capture a live PaseoApi handle from lifecycle events too so auto-organize can run even before any RPC.
   const unsubCreatedCapture = server.on("agent.created", (_event, ctx) => {
     latestPaseoApi = ctx.paseo;
   });
@@ -163,13 +174,17 @@ export default function contribute(server: PluginServerContext) {
     const registry = await store.getRegistrySnapshot();
     const orgStatus = await organizer.getStatus();
     const mergeCandidates = computeMergeCandidates(registry);
+    const lintHints = computeLintHints(registry);
     return {
       wikiRoot: store.rootDir,
       mcpUrl: mcpHost.port > 0 ? mcpHost.mcpUrl : `http://127.0.0.1:${settings.mcpPort}/mcp`,
       version: registry.version,
       cardCount: Object.keys(registry.cards).length,
+      conceptCount: Object.keys(registry.concepts).length,
       skillCount: Object.keys(registry.skills).length,
       assetCount: Object.keys(registry.assetHashToCards).length,
+      relationCount: countTotalRelations(registry),
+      orphanCardCount: lintHints.orphanCardIds.length,
       cardsSinceLastOrganize: registry.cardsSinceLastOrganize,
       lastOrganizedAt: registry.lastOrganizedAt,
       autoOrganizeEnabled: settings.autoOrganizeEnabled,
@@ -191,6 +206,7 @@ export default function contribute(server: PluginServerContext) {
     });
     return {
       cards: res.cards,
+      concepts: res.concepts,
       skills: res.skills,
     };
   });
@@ -198,6 +214,11 @@ export default function contribute(server: PluginServerContext) {
   server.handle(getWikiCardDetail, async ({ cardId }, ctx) => {
     latestPaseoApi = ctx.paseo;
     return getStore().getCard(cardId, true);
+  });
+
+  server.handle(getWikiConceptDetail, async ({ slug }, ctx) => {
+    latestPaseoApi = ctx.paseo;
+    return getStore().getConcept(slug);
   });
 
   server.handle(triggerWikiOrganize, async ({ providerOverride }, ctx) => {

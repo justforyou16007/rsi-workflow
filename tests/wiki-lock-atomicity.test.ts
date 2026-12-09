@@ -51,6 +51,7 @@ describe("SharedWikiStore multi-project atomic concurrency", () => {
           effectFiles: [{ path: sharedEffectFile, description: `effect ${i}` }],
           evidence: `Verification proof ${i}`,
           evidenceFiles: [{ path: sharedEvidenceFile, description: `evidence ${i}` }],
+          relations: [],
           relatedCards: [],
           mergedFrom: [],
         }),
@@ -74,7 +75,7 @@ describe("SharedWikiStore multi-project atomic concurrency", () => {
     const logContent = await readFile(storeA.logPath, "utf8");
     const insertLines = logContent
       .split("\n")
-      .filter((line) => line.includes("INSERT_CARD"));
+      .filter((line) => line.includes("] ingest | "));
     expect(insertLines).toHaveLength(20);
   });
 });

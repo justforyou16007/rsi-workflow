@@ -164,8 +164,8 @@ export function RsiSettingsScreen({ theme }: PluginSurfaceProps) {
             placeholder="留空 = 继承主会话"
           />
           <SettingsInput
-            label="Wiki 整理会话模型覆盖（可选）"
-            hint="格式 provider/model；留空则自动沿用当前可用默认模型"
+            label="Wiki 内部 Agent 模型覆盖（可选）"
+            hint="用于共享 LLM Wiki 的查询、写入/建链与整理 Agent；格式 provider/model，留空则自动沿用当前可用默认模型"
             initialValue={values.organizerProviderOverride}
             onChangeText={(text) => updateField("organizerProviderOverride", text)}
             placeholder="留空 = 自动检测"

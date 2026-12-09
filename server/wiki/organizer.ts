@@ -2,15 +2,16 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type { ServerPaseoApi } from "../paseo-types.js";
 import type { RsiSettingsValues } from "../../shared/settings.js";
 import type { WikiOrganizeRun } from "../../shared/types.js";
+import type { ServerPaseoApi } from "../paseo-types.js";
+import { resolveWikiAgentProvider } from "./agent-runner.js";
 import { atomicWriteJson, withAtomicLock } from "./lock.js";
-import { SharedWikiStore, type OrganizeSnapshot } from "./store.js";
+import { SharedWikiStore, type StagingSnapshot } from "./store.js";
 
 interface PersistedOrganizeState {
   activeRun: WikiOrganizeRun | null;
-  activeSnapshot: OrganizeSnapshot | null;
+  activeSnapshot: StagingSnapshot | null;
   recentRuns: WikiOrganizeRun[];
 }
 
@@ -20,76 +21,41 @@ const DEFAULT_ORGANIZE_STATE: PersistedOrganizeState = {
   recentRuns: [],
 };
 
-export function buildOrganizerPrompt(snapshot: OrganizeSnapshot, wikiRoot: string): string {
+export function buildOrganizerPrompt(snapshot: StagingSnapshot, wikiRoot: string): string {
   return [
-    "# Shared LLM Wiki 整理任务（参考 Karpathy LLM Wiki 规范）",
+    "# Shared LLM Wiki 定期体检与整理任务（Karpathy LLM Wiki Lint & Curate）",
     "",
     `你正在一个**隔离的快照目录**中整理共享 LLM Wiki：\`${snapshot.stagingDir}\`（主库路径：\`${wikiRoot}\`，快照基线版本：\`v${snapshot.baseVersion}\`）。`,
-    "请只修改当前快照目录下的 `cards/*.md`、`skills/*/SKILL.md`、`ORGANIZE_REPORT.md`，**严禁直接修改主库目录或删除任何归档文件**。",
-    "你完成本轮回答后，插件后台会自动加锁校验所有卡片并把改动原子合并回主库（整理期间其他项目新插入的卡片会自动保留，不会冲突丢失）。",
+    "请先阅读 `SCHEMA.md`、`index.md`、`MERGE_CANDIDATES.json` 和 `LINT_HINTS.json`。",
+    "你只需要编辑当前快照目录下的 `cards/*.md`、`concepts/*.md`、`skills/*/SKILL.md` 和 `ORGANIZE_REPORT.md`，**严禁直接修改主库目录或删除任何归档文件**。",
+    "你完成本轮回答后，插件后台会自动运行规则格式闸门，校验全部通过后原子合并回主库（整理期间其他项目并发写入的新卡片会自动保留，不会冲突丢失）。",
     "",
-    "## 必须完成的整理项",
+    "## 必须完成的整理项（严格落实 Karpathy LLM Wiki 思想）",
     "",
-    "1. **优先检查 `MERGE_CANDIDATES.json`（共享相同归档文件或相同 skill 的卡片组）**：",
-    "   - 阅读同组卡片，若它们描述同一类问题、引用同一份归档文件（`sha256` 相同）或使用同一个 skill 解决重叠场景，将它们合并为一张更清晰、无冗余的规范卡片。",
-    "   - 合并时保留所有关键问题上下文、完整解决方案步骤，并把被合并卡片的所有唯一 `skillRefs`、`effectAssets`、`evidenceAssets`、`tags` 全部合入保留卡片的 JSON frontmatter 与正文。",
-    "   - 在合并后卡片的 frontmatter 中将原卡片 ID 记入 `mergedFrom`，并删除已被完全合并吸收的旧卡片文件。",
-    "   - 若同组卡片虽然共用 skill/文件但属于不同独立问题，不要强行合并，而是互相写入 `relatedCards` 建立双向交叉引用。",
+    "1. **优先审查 `MERGE_CANDIDATES.json`（共享相同归档文件或相同 skill 的卡片组）**：",
+    "   - 阅读同组卡片，如果它们解决的是同一类问题、引用同一份归档文件（`sha256` 相同）或使用同一个 skill 处理重叠场景，将它们**合并**为一张更凝练、无冗余的规范卡片；",
+    "   - 合并时保留所有关键问题背景与方案步骤，把被合并卡片的所有唯一 `skillRefs`、`effectAssets`、`evidenceAssets`、`tags`、`relations` 合并到保留卡片中，并在 frontmatter 的 `mergedFrom` 中记录被合并的旧卡片 ID，然后删除已被完全吸收的旧卡片文件；",
+    "   - 删除旧卡片前，务必检查全库其他卡片和 `concepts/*.md` 里是否还有指向旧卡片 ID 的 `relations` 或 `cardIds`，全部改指向合并后的新卡片 ID（否则后台断链检查会拦截提交）；",
+    "   - 如果同组卡片虽然共用 skill/文件但属于不同问题，不要强行合并，而是为它们补充明确的 `relations`（`extends` / `supersedes` / `contradicts` / `related`）。",
     "",
-    "2. **Karpathy LLM Wiki 常规策展与健康维护**：",
-    "   - **Skill 整理**：检查 `skills/*/SKILL.md`，合并内容高度重复的 skill 文档，精炼步骤说明，并同步更新所有引用卡片的 `skillRefs` 和正文链接。",
-    "   - **矛盾与过期清理**：若新卡片推翻或更新了旧卡片的结论，更新正文说明并记录关联，避免过时结论误导后续任务。",
-    "   - **交叉引用与孤立卡片**：为语义相关但尚未互链的卡片补充 `relatedCards`，确保知识形成网状结构。",
+    "2. **审查 `LINT_HINTS.json` 并执行 Karpathy LLM Wiki 全库健康维护**：",
+    "   - **孤立卡片（`orphanCardIds`）**：阅读孤立卡片，寻找语义相关的卡片建立明确的 `relations` 关联，并挂入对应的 `concepts/<slug>.md`；",
+    "   - **未对称关系（`asymmetricRelations`）**：为单向的 `related` 关系补全双向链接；",
+    "   - **矛盾与过时核查（`unresolvedContradictions`）**：检查存在 `contradicts` 关系的卡片或被更新证据推翻的旧结论，更新结论说明，明确标出 `supersedes` 或适用边界差异；",
+    "   - **提炼跨项目概念综合页（`suggestedConceptsBySkill` 与 `concepts/*.md`）**：对反复出现、跨项目共享的主题或高频 skill，创建或更新 `concepts/<slug>.md` 综合页，梳理该主题的演进脉络、当前推荐方案、已知陷阱与关联卡片；",
+    "   - **Skill 精炼与去重**：检查 `skills/*/SKILL.md`，合并内容高度重复的 skill 文档，精炼步骤说明并同步更新引用卡片的 `skillRefs`。",
     "",
-    "3. **严格遵守卡片硬约束（否则后台校验将拒绝整批提交）**：",
-    "   - 每张 `cards/<id>.md` 顶部必须保留合法的 JSON frontmatter，且 `id` 与文件名 `<id>` 一致。",
-    "   - 正文必须严格保留 4 个二级标题且内容均非空：`## 问题`、`## 解决方案`、`## 效果`、`## 证据`。",
-    "   - `skillRefs` 至少 1 项且每个 `slug` 必须存在于当前快照的 `skills/<slug>/SKILL.md`。",
-    "   - `effectAssets` 与 `evidenceAssets` 各至少 1 项，且其 `archivedRelPath` 必须是原卡片已有的真实归档路径（不要编造路径）。",
+    "3. **严格遵守后台规则闸门硬约束（不满足会拒绝整批提交）**：",
+    "   - 每张 `cards/<id>.md` 顶部必须有合法 JSON frontmatter，且 `id` 与文件名 `<id>` 一致；",
+    "   - 正文必须严格保留 4 个非空二级标题：`## 问题`、`## 解决方案`、`## 效果`、`## 证据`；",
+    "   - `skillRefs` 至少 1 项且对应 `skills/<slug>/SKILL.md` 真实存在；",
+    "   - `effectAssets` 与 `evidenceAssets` 各至少 1 项且 `archivedRelPath` 真实存在；",
+    "   - 所有卡片 `relations` 的 `targetId` 与所有概念页 `cardIds` 必须指向真实存在的卡片（严禁断链或自指）。",
     "",
     "4. **输出整理报告**：",
-    "   - 在当前目录写入 `ORGANIZE_REPORT.md`，简明列出：合并了哪些卡片、整理了哪些 skill、新增了哪些交叉引用、发现了哪些矛盾或待人工关注项。",
+    "   - 在当前目录写入 `ORGANIZE_REPORT.md`，清楚列出：合并了哪些卡片、建立了哪些新关系、处理了哪些孤立卡/矛盾卡、新增或更新了哪些 `concepts/` 综合页和 `skills/` 文档。",
     "   - 完成后给出简洁的文字总结即可结束本轮。",
   ].join("\n");
-}
-
-async function resolveOrganizerProvider(
-  paseo: ServerPaseoApi,
-  override?: string,
-): Promise<string> {
-  const cleaned = override?.trim();
-  if (cleaned) {
-    return cleaned;
-  }
-  try {
-    const listed = await paseo.agents.list({ page: { limit: 20 } });
-    for (const entry of listed.entries) {
-      if (entry.agent.provider && entry.agent.model) {
-        return `${entry.agent.provider}/${entry.agent.model}`;
-      }
-      if (entry.agent.provider) {
-        return entry.agent.provider;
-      }
-    }
-  } catch {
-    // Fall through to provider catalog lookup.
-  }
-  try {
-    const available = await paseo.providers.listAvailable();
-    const first = available.providers[0];
-    if (first) {
-      const modelsRes = await paseo.providers.listModels(first.provider);
-      const modelList = modelsRes.models ?? [];
-      const defaultModel = modelList.find((m) => m.isDefault) ?? modelList[0];
-      if (defaultModel) {
-        return `${first.provider}/${defaultModel.id}`;
-      }
-      return first.provider;
-    }
-  } catch {
-    // Fall through to safe fallback.
-  }
-  return "claude";
 }
 
 export class WikiOrganizerService {
@@ -173,10 +139,10 @@ export class WikiOrganizerService {
   }
 
   /**
-   * Starts a new isolated organize run:
-   * 1. Snapshots the wiki under an exclusive lock into `.organize-runs/<runId>/`.
-   * 2. Creates a dedicated Paseo workspace + organizer agent on that snapshot directory.
-   * 3. Records active run state so `agent.turn_ended` automatically commits atomically.
+   * Starts a new isolated organize run (NEVER exposed as an MCP tool):
+   * 1. Snapshots the wiki under an exclusive lock into `.runs/<runId>/` with MERGE_CANDIDATES + LINT_HINTS.
+   * 2. Creates a dedicated visible Paseo workspace + `wiki-organizer` agent on that snapshot directory.
+   * 3. Records active run state so `agent.turn_ended` automatically validates and commits atomically.
    */
   async triggerOrganize(
     paseo: ServerPaseoApi,
@@ -192,10 +158,10 @@ export class WikiOrganizerService {
       const settings = await this.getSettings();
       const store = this.getStore();
       const runId = `org-${new Date().toISOString().slice(0, 10).replace(/-/g, "")}-${randomUUID().slice(0, 6)}`;
-      const snapshot = await store.createOrganizeSnapshot(runId);
+      const snapshot = await store.createStagingSnapshot(runId, "organize");
       const startedAt = new Date().toISOString();
 
-      const provider = await resolveOrganizerProvider(
+      const provider = await resolveWikiAgentProvider(
         paseo,
         providerOverride || settings.organizerProviderOverride,
       );
@@ -246,10 +212,6 @@ export class WikiOrganizerService {
     });
   }
 
-  /**
-   * Called from `server.on("agent.turn_ended")` when the organizer agent finishes its turn.
-   * Atomically validates and commits staged changes back into the shared wiki store.
-   */
   async handleOrganizerTurnEnded(
     agentId: string,
     outcomeKind: "completed" | "failed" | "canceled",

@@ -9,6 +9,7 @@ import { Pressable, Text, View } from "react-native";
 import {
   getProjectInstallStatus,
   getWikiCardDetail,
+  getWikiConceptDetail,
   getWikiOverview,
   installToProject,
   listInstalledProjects,
@@ -19,7 +20,9 @@ import {
 import type {
   ProjectInstallStatus,
   WikiCardMeta,
+  WikiConceptMeta,
   WikiOverview,
+  WikiRelationType,
   WikiSkillMeta,
   WorkflowRun,
 } from "../../shared/types.js";
@@ -52,6 +55,7 @@ export function RsiDashboardScreen({ theme, layout, navigation }: PluginScreenPr
   const callWikiOverview = useRpc(getWikiOverview);
   const callQueryWiki = useRpc(queryWikiCards);
   const callCardDetail = useRpc(getWikiCardDetail);
+  const callConceptDetail = useRpc(getWikiConceptDetail);
   const callTriggerOrganize = useRpc(triggerWikiOrganize);
 
   const [tab, setTab] = useState<DashboardTab>("workflows");
@@ -69,11 +73,22 @@ export function RsiDashboardScreen({ theme, layout, navigation }: PluginScreenPr
   const [wikiOverview, setWikiOverview] = useState<WikiOverview | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [cards, setCards] = useState<WikiCardMeta[]>([]);
+  const [concepts, setConcepts] = useState<WikiConceptMeta[]>([]);
   const [skills, setSkills] = useState<WikiSkillMeta[]>([]);
   const [selectedCardDetail, setSelectedCardDetail] = useState<{
     meta: WikiCardMeta;
     markdown: string;
     skills: Array<{ slug: string; title: string; relPath: string; markdown: string }>;
+    incomingRelations: Array<{
+      sourceId: string;
+      sourceTitle: string;
+      type: WikiRelationType;
+      note?: string;
+    }>;
+  } | null>(null);
+  const [selectedConceptDetail, setSelectedConceptDetail] = useState<{
+    meta: WikiConceptMeta;
+    markdown: string;
   } | null>(null);
 
   const loadWorkflows = useCallback(async () => {
@@ -118,6 +133,7 @@ export function RsiDashboardScreen({ theme, layout, navigation }: PluginScreenPr
       ]);
       setWikiOverview(overview);
       setCards(queried.cards);
+      setConcepts(queried.concepts);
       setSkills(queried.skills);
     },
     [callWikiOverview, callQueryWiki, searchQuery],
@@ -161,7 +177,21 @@ export function RsiDashboardScreen({ theme, layout, navigation }: PluginScreenPr
     setBusy(true);
     try {
       const detail = await callCardDetail({ cardId });
+      setSelectedConceptDetail(null);
       setSelectedCardDetail(detail);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleOpenConcept = async (slug: string) => {
+    setBusy(true);
+    try {
+      const detail = await callConceptDetail({ slug });
+      setSelectedCardDetail(null);
+      setSelectedConceptDetail(detail);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
     } finally {
@@ -502,6 +532,8 @@ export function RsiDashboardScreen({ theme, layout, navigation }: PluginScreenPr
 
               <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
                 <RsiStatTile theme={theme} label="知识卡片" value={wikiOverview.cardCount} />
+                <RsiStatTile theme={theme} label="概念综合页" value={wikiOverview.conceptCount} />
+                <RsiStatTile theme={theme} label="卡片关系边" value={wikiOverview.relationCount} />
                 <RsiStatTile theme={theme} label="Skills 文档" value={wikiOverview.skillCount} />
                 <RsiStatTile theme={theme} label="归档文件" value={wikiOverview.assetCount} />
                 <RsiStatTile
@@ -511,8 +543,8 @@ export function RsiDashboardScreen({ theme, layout, navigation }: PluginScreenPr
                 />
                 <RsiStatTile
                   theme={theme}
-                  label="候选合并组"
-                  value={wikiOverview.mergeCandidateGroupCount}
+                  label="候选合并/孤立"
+                  value={`${wikiOverview.mergeCandidateGroupCount}/${wikiOverview.orphanCardCount}`}
                 />
               </View>
 
@@ -596,6 +628,46 @@ export function RsiDashboardScreen({ theme, layout, navigation }: PluginScreenPr
               />
             </View>
 
+            {concepts.length > 0 ? (
+              <View style={{ gap: 6 }}>
+                <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
+                  跨项目概念综合页 ({concepts.length})
+                </Text>
+                <View style={{ gap: 6 }}>
+                  {concepts.map((concept) => (
+                    <Pressable
+                      key={concept.slug}
+                      onPress={() => void handleOpenConcept(concept.slug)}
+                      style={{
+                        padding: 10,
+                        borderRadius: 8,
+                        borderWidth: 1,
+                        borderColor:
+                          selectedConceptDetail?.meta.slug === concept.slug
+                            ? theme.colors.accent
+                            : theme.colors.border,
+                        backgroundColor: theme.colors.surface0,
+                        gap: 2,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          color: theme.colors.foreground,
+                          fontSize: 13,
+                          fontWeight: "600",
+                        }}
+                      >
+                        {concept.title} ({concept.slug})
+                      </Text>
+                      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                        {concept.summary} · 关联卡片: {concept.cardIds.length}
+                      </Text>
+                    </Pressable>
+                  ))}
+                </View>
+              </View>
+            ) : null}
+
             {skills.length > 0 ? (
               <View style={{ gap: 4 }}>
                 <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
@@ -658,14 +730,51 @@ export function RsiDashboardScreen({ theme, layout, navigation }: PluginScreenPr
                       {card.summary}
                     </Text>
                     <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                      项目: {card.project} · Skills: {card.skillRefs.join(", ")} · 效果文件:{" "}
-                      {card.effectAssets.length} · 证据文件: {card.evidenceAssets.length}
+                      项目: {card.project} · Skills: {card.skillRefs.join(", ")} · 关系:{" "}
+                      {card.relations.length} · 效果/证据文件:{" "}
+                      {card.effectAssets.length}/{card.evidenceAssets.length}
                     </Text>
                   </Pressable>
                 ))
               )}
             </View>
           </RsiCard>
+
+          {selectedConceptDetail ? (
+            <RsiCard theme={theme}>
+              <View
+                style={{
+                  flexDirection: "row",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                }}
+              >
+                <Text style={{ color: theme.colors.foreground, fontSize: 15, fontWeight: "700" }}>
+                  概念综合页：{selectedConceptDetail.meta.title}
+                </Text>
+                <RsiButton
+                  theme={theme}
+                  label="关闭"
+                  variant="secondary"
+                  onPress={() => setSelectedConceptDetail(null)}
+                />
+              </View>
+              <Markdown>{selectedConceptDetail.markdown}</Markdown>
+              {selectedConceptDetail.meta.cardIds.length > 0 ? (
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                  {selectedConceptDetail.meta.cardIds.map((cid) => (
+                    <RsiButton
+                      key={cid}
+                      theme={theme}
+                      label={`打开卡片 ${cid}`}
+                      variant="secondary"
+                      onPress={() => void handleOpenCard(cid)}
+                    />
+                  ))}
+                </View>
+              ) : null}
+            </RsiCard>
+          ) : null}
 
           {selectedCardDetail ? (
             <RsiCard theme={theme}>
@@ -686,6 +795,47 @@ export function RsiDashboardScreen({ theme, layout, navigation }: PluginScreenPr
                   onPress={() => setSelectedCardDetail(null)}
                 />
               </View>
+
+              {selectedCardDetail.meta.relations.length > 0 ||
+              selectedCardDetail.incomingRelations.length > 0 ? (
+                <View
+                  style={{
+                    padding: 10,
+                    borderRadius: 8,
+                    backgroundColor: theme.colors.surface2,
+                    gap: 6,
+                  }}
+                >
+                  <Text
+                    style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}
+                  >
+                    卡片知识图谱关系
+                  </Text>
+                  {selectedCardDetail.meta.relations.map((rel) => (
+                    <Pressable
+                      key={`out-${rel.type}-${rel.targetId}`}
+                      onPress={() => void handleOpenCard(rel.targetId)}
+                    >
+                      <Text style={{ color: theme.colors.accent, fontSize: 12 }}>
+                        • [{rel.type}] → {rel.targetId}
+                        {rel.note ? `（${rel.note}）` : ""}
+                      </Text>
+                    </Pressable>
+                  ))}
+                  {selectedCardDetail.incomingRelations.map((inc) => (
+                    <Pressable
+                      key={`in-${inc.type}-${inc.sourceId}`}
+                      onPress={() => void handleOpenCard(inc.sourceId)}
+                    >
+                      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                        • 被 {inc.sourceId}（{inc.sourceTitle}）[{inc.type}]
+                        {inc.note ? `：${inc.note}` : ""}
+                      </Text>
+                    </Pressable>
+                  ))}
+                </View>
+              ) : null}
+
               <Markdown>{selectedCardDetail.markdown}</Markdown>
               {selectedCardDetail.skills.length > 0 ? (
                 <View style={{ gap: 8, marginTop: 8 }}>

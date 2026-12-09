@@ -52,6 +52,21 @@ export const WikiAssetRefSchema = z.object({
 });
 export type WikiAssetRef = z.infer<typeof WikiAssetRefSchema>;
 
+export const WikiRelationTypeSchema = z.enum([
+  "extends",
+  "supersedes",
+  "contradicts",
+  "related",
+]);
+export type WikiRelationType = z.infer<typeof WikiRelationTypeSchema>;
+
+export const WikiCardRelationSchema = z.object({
+  targetId: z.string().min(1),
+  type: WikiRelationTypeSchema,
+  note: z.string().optional(),
+});
+export type WikiCardRelation = z.infer<typeof WikiCardRelationSchema>;
+
 export const WikiCardMetaSchema = z.object({
   id: z.string(),
   title: z.string(),
@@ -61,8 +76,9 @@ export const WikiCardMetaSchema = z.object({
   skillRefs: z.array(z.string()),
   effectAssets: z.array(WikiAssetRefSchema),
   evidenceAssets: z.array(WikiAssetRefSchema),
-  relatedCards: z.array(z.string()),
-  mergedFrom: z.array(z.string()),
+  relations: z.array(WikiCardRelationSchema).default([]),
+  relatedCards: z.array(z.string()).default([]),
+  mergedFrom: z.array(z.string()).default([]),
   summary: z.string(),
   createdAt: z.string(),
   updatedAt: z.string(),
@@ -78,6 +94,17 @@ export const WikiSkillMetaSchema = z.object({
   updatedAt: z.string(),
 });
 export type WikiSkillMeta = z.infer<typeof WikiSkillMetaSchema>;
+
+export const WikiConceptMetaSchema = z.object({
+  slug: z.string(),
+  title: z.string(),
+  summary: z.string(),
+  relPath: z.string(),
+  cardIds: z.array(z.string()).default([]),
+  skillRefs: z.array(z.string()).default([]),
+  updatedAt: z.string(),
+});
+export type WikiConceptMeta = z.infer<typeof WikiConceptMetaSchema>;
 
 export const WikiOrganizeRunStatusSchema = z.enum([
   "running",
@@ -108,8 +135,11 @@ export const WikiOverviewSchema = z.object({
   mcpUrl: z.string(),
   version: z.number().int().nonnegative(),
   cardCount: z.number().int().nonnegative(),
+  conceptCount: z.number().int().nonnegative(),
   skillCount: z.number().int().nonnegative(),
   assetCount: z.number().int().nonnegative(),
+  relationCount: z.number().int().nonnegative(),
+  orphanCardCount: z.number().int().nonnegative(),
   cardsSinceLastOrganize: z.number().int().nonnegative(),
   lastOrganizedAt: z.string().nullable(),
   autoOrganizeEnabled: z.boolean(),

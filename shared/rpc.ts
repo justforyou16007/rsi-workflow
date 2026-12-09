@@ -3,6 +3,7 @@ import { z } from "zod";
 import {
   ProjectInstallStatusSchema,
   WikiCardMetaSchema,
+  WikiConceptMetaSchema,
   WikiOrganizeRunSchema,
   WikiOverviewSchema,
   WikiSkillMetaSchema,
@@ -111,6 +112,7 @@ export const queryWikiCards = defineRpc({
   }),
   output: z.object({
     cards: z.array(WikiCardMetaSchema),
+    concepts: z.array(WikiConceptMetaSchema),
     skills: z.array(WikiSkillMetaSchema),
   }),
 });
@@ -131,6 +133,25 @@ export const getWikiCardDetail = defineRpc({
         markdown: z.string(),
       }),
     ),
+    incomingRelations: z.array(
+      z.object({
+        sourceId: z.string(),
+        sourceTitle: z.string(),
+        type: z.enum(["extends", "supersedes", "contradicts", "related"]),
+        note: z.string().optional(),
+      }),
+    ),
+  }),
+});
+
+export const getWikiConceptDetail = defineRpc({
+  name: "wiki.get_concept_detail",
+  input: z.object({
+    slug: z.string().min(1),
+  }),
+  output: z.object({
+    meta: WikiConceptMetaSchema,
+    markdown: z.string(),
   }),
 });
 

@@ -1,17 +1,26 @@
 import { createHash, randomUUID } from "node:crypto";
-import { access, copyFile, mkdir, readdir, readFile, rm, stat } from "node:fs/promises";
+import { access, copyFile, mkdir, readdir, readFile, rename, rm, stat } from "node:fs/promises";
 import path from "node:path";
-import type { WikiAssetRef, WikiCardMeta, WikiSkillMeta } from "../../shared/types.js";
+import type {
+  WikiAssetRef,
+  WikiCardMeta,
+  WikiConceptMeta,
+  WikiRelationType,
+  WikiSkillMeta,
+} from "../../shared/types.js";
 import { atomicWriteFile, atomicWriteJson, expandHomePath, withAtomicLock } from "./lock.js";
 import {
   buildCardSummary,
   collectAssetHashes,
   InsertCardInputSchema,
+  normalizeRelations,
   normalizeSlug,
   parseAndValidateCardMarkdown,
+  parseConceptMarkdown,
   parseSkillMarkdown,
   renderCardMarkdown,
   renderSkillMarkdown,
+  renderWikiSchemaMd,
   safeAssetFilename,
   type InsertCardInput,
   type LocalFileInput,
@@ -19,15 +28,20 @@ import {
 } from "./schema.js";
 
 export interface WikiRegistry {
-  schemaVersion: 1;
+  schemaVersion: 2;
   version: number;
   updatedAt: string;
   cardsSinceLastOrganize: number;
   lastOrganizedAt: string | null;
   cards: Record<string, WikiCardMeta>;
+  concepts: Record<string, WikiConceptMeta>;
   skills: Record<string, WikiSkillMeta>;
   assetHashToCards: Record<string, string[]>;
   skillToCards: Record<string, string[]>;
+  incomingRelations: Record<
+    string,
+    Array<{ sourceId: string; type: WikiRelationType; note?: string }>
+  >;
 }
 
 export interface MergeCandidateGroup {
@@ -36,23 +50,51 @@ export interface MergeCandidateGroup {
   cardIds: string[];
 }
 
-export interface OrganizeSnapshot {
+export interface WikiLintHints {
+  orphanCardIds: string[];
+  asymmetricRelations: Array<{ fromId: string; toId: string; type: WikiRelationType }>;
+  unresolvedContradictions: Array<{ fromId: string; toId: string; note?: string }>;
+  suggestedConceptsBySkill: Array<{ skillSlug: string; cardIds: string[] }>;
+}
+
+export interface StagingSnapshot {
   runId: string;
+  kind: "query" | "ingest" | "organize";
   baseVersion: number;
   stagingDir: string;
   snapshotCardVersions: Record<string, number>;
+  snapshotConceptUpdatedAt: Record<string, string>;
   snapshotSkillUpdatedAt: Record<string, string>;
   mergeCandidates: MergeCandidateGroup[];
+  lintHints: WikiLintHints;
 }
 
-export interface OrganizeCommitResult {
+export interface StagingCommitOptions {
+  logAction: "ingest" | "organize";
+  logTitle: string;
+  resetOrganizeCounter: boolean;
+  /**
+   * For ingest runs: asset relative paths that were archived from the caller's
+   * effectFiles/evidenceFiles and MUST be referenced by at least one created/updated card.
+   */
+  requiredEffectAssetRelPaths?: string[];
+  requiredEvidenceAssetRelPaths?: string[];
+  /** For ingest runs: at least one card must be created or updated. */
+  requireCardMutation?: boolean;
+}
+
+export interface StagingCommitResult {
   committed: boolean;
   newVersion: number;
-  mergedOrUpdatedCards: string[];
+  createdOrUpdatedCards: string[];
   removedCards: string[];
+  updatedConcepts: string[];
+  removedConcepts: string[];
+  updatedSkills: string[];
   preservedConcurrentCards: string[];
   conflicts: Array<{ cardId: string; reason: string }>;
-  updatedSkills: string[];
+  cardsSinceLastOrganize: number;
+  lastOrganizedAt: string | null;
   summary: string;
 }
 
@@ -67,21 +109,25 @@ export interface WikiQueryOptions {
 export interface WikiQueryResult {
   version: number;
   cards: WikiCardMeta[];
+  concepts: WikiConceptMeta[];
   skills: WikiSkillMeta[];
   totalCards: number;
+  totalConcepts: number;
   totalSkills: number;
 }
 
 const DEFAULT_REGISTRY = (): WikiRegistry => ({
-  schemaVersion: 1,
+  schemaVersion: 2,
   version: 0,
   updatedAt: new Date().toISOString(),
   cardsSinceLastOrganize: 0,
   lastOrganizedAt: null,
   cards: {},
+  concepts: {},
   skills: {},
   assetHashToCards: {},
   skillToCards: {},
+  incomingRelations: {},
 });
 
 async function pathExists(target: string): Promise<boolean> {
@@ -103,10 +149,55 @@ async function hashFileSha256(filePath: string): Promise<{ sha256: string; sizeB
   return { sha256, sizeBytes: info.size };
 }
 
+function normalizeLoadedRegistry(raw: Partial<WikiRegistry>): WikiRegistry {
+  const base = DEFAULT_REGISTRY();
+  const cards: Record<string, WikiCardMeta> = {};
+  for (const [id, c] of Object.entries(raw.cards ?? {})) {
+    const { relations, relatedCards } = normalizeRelations(c.relations, c.relatedCards, id);
+    cards[id] = {
+      ...c,
+      id,
+      relations,
+      relatedCards,
+      mergedFrom: c.mergedFrom ?? [],
+    };
+  }
+  const concepts: Record<string, WikiConceptMeta> = {};
+  for (const [slug, concept] of Object.entries(raw.concepts ?? {})) {
+    concepts[slug] = {
+      ...concept,
+      slug,
+      cardIds: concept.cardIds ?? [],
+      skillRefs: concept.skillRefs ?? [],
+    };
+  }
+  const reg: WikiRegistry = {
+    schemaVersion: 2,
+    version: raw.version ?? base.version,
+    updatedAt: raw.updatedAt ?? base.updatedAt,
+    cardsSinceLastOrganize: raw.cardsSinceLastOrganize ?? 0,
+    lastOrganizedAt: raw.lastOrganizedAt ?? null,
+    cards,
+    concepts,
+    skills: raw.skills ?? {},
+    assetHashToCards: {},
+    skillToCards: {},
+    incomingRelations: {},
+  };
+  rebuildReverseMaps(reg);
+  return reg;
+}
+
 function rebuildReverseMaps(registry: WikiRegistry): void {
   const assetMap: Record<string, string[]> = {};
   const skillMap: Record<string, string[]> = {};
+  const incoming: WikiRegistry["incomingRelations"] = {};
+
   for (const card of Object.values(registry.cards)) {
+    const normalized = normalizeRelations(card.relations, card.relatedCards, card.id);
+    card.relations = normalized.relations;
+    card.relatedCards = normalized.relatedCards;
+
     for (const hash of collectAssetHashes(card)) {
       if (!assetMap[hash]) assetMap[hash] = [];
       if (!assetMap[hash].includes(card.id)) assetMap[hash].push(card.id);
@@ -115,11 +206,25 @@ function rebuildReverseMaps(registry: WikiRegistry): void {
       if (!skillMap[skill]) skillMap[skill] = [];
       if (!skillMap[skill].includes(card.id)) skillMap[skill].push(card.id);
     }
+    for (const rel of card.relations) {
+      if (!incoming[rel.targetId]) incoming[rel.targetId] = [];
+      incoming[rel.targetId].push({
+        sourceId: card.id,
+        type: rel.type,
+        ...(rel.note ? { note: rel.note } : {}),
+      });
+    }
   }
+
   for (const list of Object.values(assetMap)) list.sort();
   for (const list of Object.values(skillMap)) list.sort();
+  for (const list of Object.values(incoming)) {
+    list.sort((a, b) => a.sourceId.localeCompare(b.sourceId));
+  }
+
   registry.assetHashToCards = assetMap;
   registry.skillToCards = skillMap;
+  registry.incomingRelations = incoming;
 }
 
 export function computeMergeCandidates(registry: WikiRegistry): MergeCandidateGroup[] {
@@ -137,12 +242,76 @@ export function computeMergeCandidates(registry: WikiRegistry): MergeCandidateGr
   return groups;
 }
 
+export function computeLintHints(registry: WikiRegistry): WikiLintHints {
+  const cards = Object.values(registry.cards);
+  const orphanCardIds: string[] = [];
+  const asymmetricRelations: WikiLintHints["asymmetricRelations"] = [];
+  const unresolvedContradictions: WikiLintHints["unresolvedContradictions"] = [];
+
+  for (const card of cards) {
+    const incoming = registry.incomingRelations[card.id] ?? [];
+    if (card.relations.length === 0 && incoming.length === 0 && cards.length > 1) {
+      orphanCardIds.push(card.id);
+    }
+    for (const rel of card.relations) {
+      if (rel.type === "contradicts") {
+        unresolvedContradictions.push({
+          fromId: card.id,
+          toId: rel.targetId,
+          ...(rel.note ? { note: rel.note } : {}),
+        });
+      }
+      const target = registry.cards[rel.targetId];
+      if (rel.type === "related" && target) {
+        const hasBackLink = target.relations.some((r) => r.targetId === card.id);
+        if (!hasBackLink) {
+          asymmetricRelations.push({
+            fromId: card.id,
+            toId: rel.targetId,
+            type: rel.type,
+          });
+        }
+      }
+    }
+  }
+
+  const coveredSkills = new Set<string>();
+  for (const concept of Object.values(registry.concepts)) {
+    for (const s of concept.skillRefs) coveredSkills.add(s);
+  }
+  const suggestedConceptsBySkill: WikiLintHints["suggestedConceptsBySkill"] = [];
+  for (const [skillSlug, cardIds] of Object.entries(registry.skillToCards)) {
+    if (cardIds.length >= 2 && !coveredSkills.has(skillSlug)) {
+      suggestedConceptsBySkill.push({ skillSlug, cardIds: [...cardIds] });
+    }
+  }
+
+  return {
+    orphanCardIds: orphanCardIds.sort(),
+    asymmetricRelations,
+    unresolvedContradictions,
+    suggestedConceptsBySkill,
+  };
+}
+
+export function countTotalRelations(registry: WikiRegistry): number {
+  let count = 0;
+  for (const card of Object.values(registry.cards)) {
+    count += card.relations.length;
+  }
+  return count;
+}
+
 export function renderIndexMarkdown(registry: WikiRegistry): string {
   const cards = Object.values(registry.cards).sort((a, b) =>
     b.updatedAt.localeCompare(a.updatedAt),
   );
+  const concepts = Object.values(registry.concepts).sort((a, b) =>
+    a.slug.localeCompare(b.slug),
+  );
   const skills = Object.values(registry.skills).sort((a, b) => a.slug.localeCompare(b.slug));
   const mergeCandidates = computeMergeCandidates(registry);
+  const lintHints = computeLintHints(registry);
 
   const byProject = new Map<string, WikiCardMeta[]>();
   for (const card of cards) {
@@ -157,16 +326,30 @@ export function renderIndexMarkdown(registry: WikiRegistry): string {
     `- Version: \`v${registry.version}\``,
     `- Updated: ${registry.updatedAt}`,
     `- Cards: ${cards.length}`,
+    `- Concepts (主题综合页): ${concepts.length}`,
     `- Skills: ${skills.length}`,
-    `- Archived Assets (unique hashes): ${Object.keys(registry.assetHashToCards).length}`,
+    `- Card Relations: ${countTotalRelations(registry)} (Orphans: ${lintHints.orphanCardIds.length})`,
+    `- Archived Raw Assets (unique sha256): ${Object.keys(registry.assetHashToCards).length}`,
     `- Cards Since Last Organize: ${registry.cardsSinceLastOrganize}`,
     `- Last Organized: ${registry.lastOrganizedAt ?? "never"}`,
     `- Merge Candidate Groups (shared asset/skill): ${mergeCandidates.length}`,
     "",
-    "## Skills (`skills/<slug>/SKILL.md`)",
+    "## Concepts / Topic Syntheses (`concepts/<slug>.md`)",
     "",
   ];
 
+  if (concepts.length === 0) {
+    lines.push("_暂无跨项目概念综合页。_", "");
+  } else {
+    for (const concept of concepts) {
+      lines.push(
+        `- [${concept.slug}](./${concept.relPath}) — **${concept.title}**: ${concept.summary} (cards: ${concept.cardIds.length}, skills: ${concept.skillRefs.join(", ") || "-"})`,
+      );
+    }
+    lines.push("");
+  }
+
+  lines.push("## Skills (`skills/<slug>/SKILL.md`)", "");
   if (skills.length === 0) {
     lines.push("_暂无 skill 文档。_", "");
   } else {
@@ -179,7 +362,7 @@ export function renderIndexMarkdown(registry: WikiRegistry): string {
     lines.push("");
   }
 
-  lines.push("## Cards by Project", "");
+  lines.push("## Experience Cards by Project (`cards/<id>.md`)", "");
   if (cards.length === 0) {
     lines.push("_暂无知识卡片。_", "");
   } else {
@@ -189,8 +372,12 @@ export function renderIndexMarkdown(registry: WikiRegistry): string {
       lines.push(`### ${project} (${projectCards.length})`, "");
       for (const card of projectCards) {
         const skillTags = card.skillRefs.map((s) => `\`skill:${s}\``).join(", ");
+        const relInfo =
+          card.relations.length > 0
+            ? ` | Relations: ${card.relations.map((r) => `${r.type}->${r.targetId}`).join(", ")}`
+            : "";
         lines.push(
-          `- [${card.id}](./cards/${card.id}.md) **${card.title}** (${card.authorRole}) — ${card.summary} | Skills: ${skillTags}`,
+          `- [${card.id}](./cards/${card.id}.md) **${card.title}** (${card.authorRole}) — ${card.summary} | Skills: ${skillTags}${relInfo}`,
         );
       }
       lines.push("");
@@ -211,11 +398,20 @@ export class SharedWikiStore {
     return path.join(this.rootDir, "cards");
   }
 
+  get conceptsDir(): string {
+    return path.join(this.rootDir, "concepts");
+  }
+
   get skillsDir(): string {
     return path.join(this.rootDir, "skills");
   }
 
-  get assetsDir(): string {
+  get rawAssetsDir(): string {
+    return path.join(this.rootDir, "raw", "assets", "sha256");
+  }
+
+  /** Legacy v0.0.1-v0.0.3 asset path kept readable for backward compatibility. */
+  get legacyAssetsDir(): string {
     return path.join(this.rootDir, "assets", "sha256");
   }
 
@@ -227,6 +423,10 @@ export class SharedWikiStore {
     return path.join(this.metaDir, "registry.json");
   }
 
+  get schemaPath(): string {
+    return path.join(this.rootDir, "SCHEMA.md");
+  }
+
   get indexPath(): string {
     return path.join(this.rootDir, "index.md");
   }
@@ -235,21 +435,26 @@ export class SharedWikiStore {
     return path.join(this.rootDir, "log.md");
   }
 
-  get organizeRunsDir(): string {
-    return path.join(this.rootDir, ".organize-runs");
+  get runsDir(): string {
+    return path.join(this.rootDir, ".runs");
   }
 
   private async ensureStructureUnlocked(): Promise<WikiRegistry> {
     await mkdir(this.cardsDir, { recursive: true });
+    await mkdir(this.conceptsDir, { recursive: true });
     await mkdir(this.skillsDir, { recursive: true });
-    await mkdir(this.assetsDir, { recursive: true });
+    await mkdir(this.rawAssetsDir, { recursive: true });
     await mkdir(this.metaDir, { recursive: true });
-    await mkdir(this.organizeRunsDir, { recursive: true });
+    await mkdir(this.runsDir, { recursive: true });
+
+    // Always keep SCHEMA.md present and up-to-date for Wiki agents.
+    if (!(await pathExists(this.schemaPath))) {
+      await atomicWriteFile(this.schemaPath, renderWikiSchemaMd());
+    }
 
     if (await pathExists(this.registryPath)) {
       const raw = await readFile(this.registryPath, "utf8");
-      const parsed = JSON.parse(raw) as WikiRegistry;
-      rebuildReverseMaps(parsed);
+      const parsed = normalizeLoadedRegistry(JSON.parse(raw) as Partial<WikiRegistry>);
       return parsed;
     }
 
@@ -257,20 +462,30 @@ export class SharedWikiStore {
     await atomicWriteJson(this.registryPath, initial);
     await atomicWriteFile(this.indexPath, renderIndexMarkdown(initial));
     if (!(await pathExists(this.logPath))) {
+      const dateStr = initial.updatedAt.slice(0, 10);
       await atomicWriteFile(
         this.logPath,
-        `# Shared LLM Wiki Log\n\n- [${initial.updatedAt}] INIT shared wiki at \`${this.rootDir}\`\n`,
+        `# Shared LLM Wiki Log\n\n## [${dateStr}] init | Shared LLM Wiki initialized\n- Root: \`${this.rootDir}\`\n\n`,
       );
     }
     return initial;
   }
 
-  private async appendLogUnlocked(entry: string): Promise<void> {
+  private async appendLogUnlocked(
+    action: "ingest" | "query" | "organize" | "skill",
+    title: string,
+    details: string,
+  ): Promise<void> {
     const existing = (await pathExists(this.logPath))
       ? await readFile(this.logPath, "utf8")
       : "# Shared LLM Wiki Log\n\n";
-    const line = `- [${new Date().toISOString()}] ${entry}\n`;
-    await atomicWriteFile(this.logPath, existing.endsWith("\n") ? `${existing}${line}` : `${existing}\n${line}`);
+    const now = new Date().toISOString();
+    const dateStr = now.slice(0, 10);
+    const block = `## [${dateStr}] ${action} | ${title}\n- Time: ${now}\n- ${details}\n\n`;
+    await atomicWriteFile(
+      this.logPath,
+      existing.endsWith("\n") ? `${existing}${block}` : `${existing}\n${block}`,
+    );
   }
 
   async init(): Promise<WikiRegistry> {
@@ -285,10 +500,19 @@ export class SharedWikiStore {
     });
   }
 
+  async appendQueryLog(question: string, summary: string): Promise<void> {
+    await withAtomicLock(this.rootDir, async () => {
+      await this.ensureStructureUnlocked();
+      const shortQ = question.replace(/\s+/g, " ").trim().slice(0, 80);
+      await this.appendLogUnlocked("query", shortQ || "Wiki query", summary);
+    });
+  }
+
   async listIndex(): Promise<{
     registry: WikiRegistry;
     indexMarkdown: string;
     mergeCandidates: MergeCandidateGroup[];
+    lintHints: WikiLintHints;
   }> {
     return withAtomicLock(this.rootDir, async () => {
       const registry = await this.ensureStructureUnlocked();
@@ -299,10 +523,14 @@ export class SharedWikiStore {
         registry,
         indexMarkdown,
         mergeCandidates: computeMergeCandidates(registry),
+        lintHints: computeLintHints(registry),
       };
     });
   }
 
+  /**
+   * Direct fast search used by UI search box and fallback when no live Paseo agent is available.
+   */
   async query(options: WikiQueryOptions = {}): Promise<WikiQueryResult> {
     return withAtomicLock(this.rootDir, async () => {
       const registry = await this.ensureStructureUnlocked();
@@ -337,7 +565,6 @@ export class SharedWikiStore {
           .join(" ")
           .toLowerCase();
 
-        // Also include full card body if token wasn't matched in metadata alone.
         let score = 0;
         let missed = false;
         for (const token of tokens) {
@@ -367,6 +594,15 @@ export class SharedWikiStore {
         return b.card.updatedAt.localeCompare(a.card.updatedAt);
       });
 
+      const matchingConcepts = Object.values(registry.concepts)
+        .filter((concept) => {
+          if (skillFilter && !concept.skillRefs.includes(skillFilter)) return false;
+          if (tokens.length === 0) return true;
+          const hay = `${concept.slug} ${concept.title} ${concept.summary}`.toLowerCase();
+          return tokens.every((t) => hay.includes(t));
+        })
+        .sort((a, b) => a.slug.localeCompare(b.slug));
+
       const matchingSkills = Object.values(registry.skills)
         .filter((skill) => {
           if (skillFilter && skill.slug !== skillFilter) return false;
@@ -379,8 +615,10 @@ export class SharedWikiStore {
       return {
         version: registry.version,
         cards: scoredCards.slice(0, limit).map((item) => item.card),
+        concepts: matchingConcepts,
         skills: matchingSkills,
         totalCards: Object.keys(registry.cards).length,
+        totalConcepts: Object.keys(registry.concepts).length,
         totalSkills: Object.keys(registry.skills).length,
       };
     });
@@ -393,6 +631,12 @@ export class SharedWikiStore {
     meta: WikiCardMeta;
     markdown: string;
     skills: Array<{ slug: string; title: string; relPath: string; markdown: string }>;
+    incomingRelations: Array<{
+      sourceId: string;
+      sourceTitle: string;
+      type: WikiRelationType;
+      note?: string;
+    }>;
   }> {
     return withAtomicLock(this.rootDir, async () => {
       const registry = await this.ensureStructureUnlocked();
@@ -417,7 +661,29 @@ export class SharedWikiStore {
           }
         }
       }
-      return { meta, markdown, skills };
+      const incomingRaw = registry.incomingRelations[cardId] ?? [];
+      const incomingRelations = incomingRaw.map((item) => ({
+        sourceId: item.sourceId,
+        sourceTitle: registry.cards[item.sourceId]?.title ?? item.sourceId,
+        type: item.type,
+        ...(item.note ? { note: item.note } : {}),
+      }));
+      return { meta, markdown, skills, incomingRelations };
+    });
+  }
+
+  async getConcept(slugInput: string): Promise<{ meta: WikiConceptMeta; markdown: string }> {
+    const slug = normalizeSlug(slugInput);
+    return withAtomicLock(this.rootDir, async () => {
+      const registry = await this.ensureStructureUnlocked();
+      const conceptPath = path.join(this.conceptsDir, `${slug}.md`);
+      if (!(await pathExists(conceptPath))) {
+        throw new Error(`Wiki concept "${slug}" not found at concepts/${slug}.md.`);
+      }
+      const markdown = await readFile(conceptPath, "utf8");
+      const meta =
+        registry.concepts[slug] ?? parseConceptMarkdown(markdown, slug).meta;
+      return { meta, markdown };
     });
   }
 
@@ -479,7 +745,7 @@ export class SharedWikiStore {
       rebuildReverseMaps(registry);
       await atomicWriteJson(this.registryPath, registry);
       await atomicWriteFile(this.indexPath, renderIndexMarkdown(registry));
-      await this.appendLogUnlocked(`UPSERT_SKILL \`${slug}\` (${meta.title})`);
+      await this.appendLogUnlocked("skill", `Upsert skill ${slug}`, `Title: ${meta.title}`);
       return meta;
     });
   }
@@ -499,15 +765,13 @@ export class SharedWikiStore {
       const { sha256, sizeBytes } = await hashFileSha256(resolved);
       const fileName = safeAssetFilename(resolved);
       const archivedFileName = `${sha256.slice(0, 16)}-${fileName}`;
-      const archivedRelPath = path.posix.join("assets", "sha256", archivedFileName);
-      const archivedAbsPath = path.join(this.assetsDir, archivedFileName);
+      const archivedRelPath = path.posix.join("raw", "assets", "sha256", archivedFileName);
+      const archivedAbsPath = path.join(this.rawAssetsDir, archivedFileName);
 
       if (!(await pathExists(archivedAbsPath))) {
         const tempTarget = `${archivedAbsPath}.tmp-${process.pid}-${randomUUID()}`;
         await copyFile(resolved, tempTarget);
         try {
-          // Use atomicWriteFile-style rename so partial copies are never visible.
-          const { rename } = await import("node:fs/promises");
           await rename(tempTarget, archivedAbsPath);
           createdAssetsForRollback.push(archivedAbsPath);
         } catch (error) {
@@ -529,11 +793,47 @@ export class SharedWikiStore {
   }
 
   /**
-   * Atomically validates and inserts a 4-section wiki card:
-   * 1. Validates problem, solution + skillRefs, effect + local files, evidence + local files.
-   * 2. Creates any missing skills supplied in `newSkills` inside the same exclusive lock.
-   * 3. Archives all referenced local files into `assets/sha256/` with rollback on failure.
-   * 4. Atomically commits card markdown, registry.json, index.md, and log.md.
+   * Pre-validates and archives local effect/evidence files into the immutable raw layer
+   * (`raw/assets/sha256/`), returning canonical WikiAssetRef records to hand to the Ingest Agent.
+   */
+  async archiveLocalFiles(
+    effectFiles: LocalFileInput[],
+    evidenceFiles: LocalFileInput[],
+  ): Promise<{ effectAssets: WikiAssetRef[]; evidenceAssets: WikiAssetRef[] }> {
+    if (effectFiles.length === 0) {
+      throw new Error("效果部分至少需要提供 1 个本机真实存在的文件（effectFiles）。");
+    }
+    if (evidenceFiles.length === 0) {
+      throw new Error("证据部分至少需要提供 1 个本机真实存在的文件（evidenceFiles）。");
+    }
+    return withAtomicLock(this.rootDir, async () => {
+      await this.ensureStructureUnlocked();
+      for (const f of [...effectFiles, ...evidenceFiles]) {
+        const resolved = expandHomePath(f.path);
+        if (!(await pathExists(resolved))) {
+          throw new Error(`引用的本机文件不存在：${resolved}`);
+        }
+        const info = await stat(resolved);
+        if (!info.isFile()) {
+          throw new Error(`引用的本机路径不是普通文件：${resolved}`);
+        }
+      }
+      const rollback: string[] = [];
+      try {
+        const effectAssets = await this.archiveFilesUnlocked(effectFiles, rollback);
+        const evidenceAssets = await this.archiveFilesUnlocked(evidenceFiles, rollback);
+        return { effectAssets, evidenceAssets };
+      } catch (error) {
+        for (const p of rollback) {
+          await rm(p, { force: true }).catch(() => {});
+        }
+        throw error;
+      }
+    });
+  }
+
+  /**
+   * Direct programmatic card insert (used by unit tests and deterministic fallback).
    */
   async insertCard(rawInput: InsertCardInput): Promise<{
     card: WikiCardMeta;
@@ -553,7 +853,6 @@ export class SharedWikiStore {
       const registry = await this.ensureStructureUnlocked();
       const now = new Date().toISOString();
 
-      // Pre-validate skill existence before mutating anything on disk.
       const missingSkills: string[] = [];
       for (const slug of normalizedSkillRefs) {
         const existsInRepo =
@@ -569,7 +868,6 @@ export class SharedWikiStore {
         );
       }
 
-      // Pre-validate all local files exist before writing anything.
       for (const f of [...input.effectFiles, ...input.evidenceFiles]) {
         const resolved = expandHomePath(f.path);
         if (!(await pathExists(resolved))) {
@@ -626,6 +924,20 @@ export class SharedWikiStore {
           ? normalizeSlug(input.id)
           : `card-${datePrefix}-${randomUUID().slice(0, 8)}`;
 
+        const { relations, relatedCards } = normalizeRelations(
+          input.relations,
+          input.relatedCards,
+          cardId,
+        );
+
+        for (const rel of relations) {
+          if (!registry.cards[rel.targetId]) {
+            throw new Error(
+              `Relation target card "${rel.targetId}" does not exist in wiki.`,
+            );
+          }
+        }
+
         const existingCard = registry.cards[cardId];
         const cardMeta: WikiCardMeta = {
           id: cardId,
@@ -636,7 +948,8 @@ export class SharedWikiStore {
           skillRefs: normalizedSkillRefs,
           effectAssets,
           evidenceAssets,
-          relatedCards: [...new Set(input.relatedCards.map((c) => c.trim()).filter(Boolean))],
+          relations,
+          relatedCards,
           mergedFrom: [...new Set(input.mergedFrom.map((c) => c.trim()).filter(Boolean))],
           summary: buildCardSummary(input.problem, input.effect),
           createdAt: existingCard?.createdAt ?? now,
@@ -652,7 +965,6 @@ export class SharedWikiStore {
           evidence: input.evidence,
         });
 
-        // Self-check generated markdown against strict parser before committing.
         parseAndValidateCardMarkdown(cardMarkdown, cardId);
 
         const cardPath = path.join(this.cardsDir, `${cardId}.md`);
@@ -667,7 +979,9 @@ export class SharedWikiStore {
         await atomicWriteJson(this.registryPath, registry);
         await atomicWriteFile(this.indexPath, renderIndexMarkdown(registry));
         await this.appendLogUnlocked(
-          `INSERT_CARD \`${cardId}\` [project=${cardMeta.project}, role=${cardMeta.authorRole}, skills=${cardMeta.skillRefs.join(",")}, assets=${collectAssetHashes(cardMeta).length}] "${cardMeta.title}"`,
+          "ingest",
+          `${cardMeta.title} (${cardId})`,
+          `project=${cardMeta.project}, role=${cardMeta.authorRole}, skills=${cardMeta.skillRefs.join(",")}, relations=${cardMeta.relations.length}, assets=${collectAssetHashes(cardMeta).length}`,
         );
 
         return {
@@ -677,7 +991,6 @@ export class SharedWikiStore {
           lastOrganizedAt: registry.lastOrganizedAt,
         };
       } catch (error) {
-        // Roll back newly created assets and skill files so a failed insert leaves zero trace.
         for (const file of createdAssetsForRollback) {
           await rm(file, { force: true }).catch(() => {});
         }
@@ -690,20 +1003,27 @@ export class SharedWikiStore {
   }
 
   /**
-   * Phase 1 of atomic organize: under a brief exclusive lock, snapshots the current
-   * cards, skills, index.md, registry.json, and pre-computed merge candidates into
-   * `.organize-runs/<runId>/` so the organizer Paseo workspace can run unlocked.
+   * Creates an isolated snapshot directory under `.runs/<runId>/` under a brief exclusive lock.
+   * Used by all 3 agent-driven operations:
+   * - `query` (read-only snapshot so query agent never sees half-written state)
+   * - `ingest` (writable staging snapshot for agent compilation + rule gate atomic commit)
+   * - `organize` (writable staging snapshot with MERGE_CANDIDATES.json + LINT_HINTS.json)
    */
-  async createOrganizeSnapshot(runId: string): Promise<OrganizeSnapshot> {
+  async createStagingSnapshot(
+    runId: string,
+    kind: "query" | "ingest" | "organize",
+  ): Promise<StagingSnapshot> {
     return withAtomicLock(this.rootDir, async () => {
       const registry = await this.ensureStructureUnlocked();
-      const stagingDir = path.join(this.organizeRunsDir, runId);
+      const stagingDir = path.join(this.runsDir, runId);
       const stagingCardsDir = path.join(stagingDir, "cards");
+      const stagingConceptsDir = path.join(stagingDir, "concepts");
       const stagingSkillsDir = path.join(stagingDir, "skills");
       const stagingMetaDir = path.join(stagingDir, "meta");
 
       await rm(stagingDir, { recursive: true, force: true });
       await mkdir(stagingCardsDir, { recursive: true });
+      await mkdir(stagingConceptsDir, { recursive: true });
       await mkdir(stagingSkillsDir, { recursive: true });
       await mkdir(stagingMetaDir, { recursive: true });
 
@@ -713,6 +1033,15 @@ export class SharedWikiStore {
         if (await pathExists(src)) {
           await copyFile(src, path.join(stagingCardsDir, `${card.id}.md`));
           snapshotCardVersions[card.id] = card.version;
+        }
+      }
+
+      const snapshotConceptUpdatedAt: Record<string, string> = {};
+      for (const concept of Object.values(registry.concepts)) {
+        const src = path.join(this.conceptsDir, `${concept.slug}.md`);
+        if (await pathExists(src)) {
+          await copyFile(src, path.join(stagingConceptsDir, `${concept.slug}.md`));
+          snapshotConceptUpdatedAt[concept.slug] = concept.updatedAt;
         }
       }
 
@@ -728,38 +1057,72 @@ export class SharedWikiStore {
       }
 
       const mergeCandidates = computeMergeCandidates(registry);
-      await atomicWriteJson(path.join(stagingMetaDir, "registry.json"), registry);
-      await atomicWriteJson(path.join(stagingDir, "MERGE_CANDIDATES.json"), {
-        generatedAt: new Date().toISOString(),
-        baseVersion: registry.version,
-        wikiRoot: this.rootDir,
-        groups: mergeCandidates,
-      });
+      const lintHints = computeLintHints(registry);
+
+      await atomicWriteFile(path.join(stagingDir, "SCHEMA.md"), renderWikiSchemaMd());
       await atomicWriteFile(path.join(stagingDir, "index.md"), renderIndexMarkdown(registry));
+      await atomicWriteJson(path.join(stagingMetaDir, "registry.json"), registry);
+
+      if (kind === "organize") {
+        await atomicWriteJson(path.join(stagingDir, "MERGE_CANDIDATES.json"), {
+          generatedAt: new Date().toISOString(),
+          baseVersion: registry.version,
+          wikiRoot: this.rootDir,
+          groups: mergeCandidates,
+        });
+        await atomicWriteJson(path.join(stagingDir, "LINT_HINTS.json"), {
+          generatedAt: new Date().toISOString(),
+          baseVersion: registry.version,
+          ...lintHints,
+        });
+      }
 
       return {
         runId,
+        kind,
         baseVersion: registry.version,
         stagingDir,
         snapshotCardVersions,
+        snapshotConceptUpdatedAt,
         snapshotSkillUpdatedAt,
         mergeCandidates,
+        lintHints,
       };
     });
   }
 
+  /** Backward-compatible alias for organizer. */
+  async createOrganizeSnapshot(runId: string): Promise<StagingSnapshot> {
+    return this.createStagingSnapshot(runId, "organize");
+  }
+
+  async cleanupStagingSnapshot(stagingDir: string): Promise<void> {
+    await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+  }
+
   /**
-   * Phase 3 of atomic organize: validates all staged cards & skills under exclusive lock,
-   * merges safely with any concurrent inserts that arrived after `snapshot.baseVersion`,
-   * and commits atomically (or rejects completely without corrupting live wiki data).
+   * Rule-based validation gate + conflict-safe atomic commit from an agent's staging directory
+   * (`ingest` or `organize`) back into the live Shared LLM Wiki.
+   *
+   * Checks enforced before any live file is mutated:
+   * 1. Every staged card strictly conforms to the 4-section schema (`问题`, `解决方案`, `效果`, `证据`).
+   * 2. Every referenced `skillRef` exists in staged or live `skills/<slug>/SKILL.md`.
+   * 3. Every referenced effect/evidence asset exists in the immutable archive (`raw/assets/sha256/` or legacy `assets/sha256/`).
+   * 4. Every relation `targetId` points to a real card in the resulting wiki (no broken links, no self-loops).
+   * 5. For `ingest`: every newly archived caller effect/evidence asset is referenced by at least one mutated card.
+   * 6. Concurrent inserts that arrived after `baseVersion` are preserved untouched; conflicting edits protect the newer live version.
    */
-  async commitOrganizeSnapshot(snapshot: OrganizeSnapshot): Promise<OrganizeCommitResult> {
+  async commitStagingSnapshot(
+    snapshot: StagingSnapshot,
+    options: StagingCommitOptions,
+  ): Promise<StagingCommitResult> {
     return withAtomicLock(this.rootDir, async () => {
       const liveRegistry = await this.ensureStructureUnlocked();
       const stagingCardsDir = path.join(snapshot.stagingDir, "cards");
+      const stagingConceptsDir = path.join(snapshot.stagingDir, "concepts");
       const stagingSkillsDir = path.join(snapshot.stagingDir, "skills");
 
-      // 1. Collect & validate all staged skills first.
+      // 1. Collect & parse staged skills
       const stagedSkills = new Map<string, { meta: WikiSkillMeta; markdown: string }>();
       if (await pathExists(stagingSkillsDir)) {
         const skillEntries = await readdir(stagingSkillsDir, { withFileTypes: true });
@@ -769,6 +1132,9 @@ export class SharedWikiStore {
           const skillPath = path.join(stagingSkillsDir, entry.name, "SKILL.md");
           if (!(await pathExists(skillPath))) continue;
           const markdown = await readFile(skillPath, "utf8");
+          if (!markdown.trim()) {
+            throw new Error(`Staged skill "${slug}" has an empty SKILL.md.`);
+          }
           const parsed = parseSkillMarkdown(markdown, slug);
           stagedSkills.set(slug, {
             meta: {
@@ -783,8 +1149,18 @@ export class SharedWikiStore {
         }
       }
 
-      // 2. Collect & strictly validate all staged cards (4-section schema + valid skill refs + existing assets).
-      const stagedCards = new Map<string, { meta: WikiCardMeta; markdown: string }>();
+      // 2. Collect & strictly validate all staged cards
+      const stagedCards = new Map<
+        string,
+        {
+          meta: WikiCardMeta;
+          problem: string;
+          solution: string;
+          effect: string;
+          evidence: string;
+          markdown: string;
+        }
+      >();
       if (await pathExists(stagingCardsDir)) {
         const cardFiles = await readdir(stagingCardsDir);
         for (const file of cardFiles) {
@@ -798,7 +1174,7 @@ export class SharedWikiStore {
             const existsInLive = Boolean(liveRegistry.skills[skillSlug]);
             if (!existsInStaged && !existsInLive) {
               throw new Error(
-                `Staged card "${fileId}" references missing skill "${skillSlug}". Organize commit aborted.`,
+                `卡片 "${fileId}" 引用了不存在的 skill "${skillSlug}"。请先在 skills/${skillSlug}/SKILL.md 创建该 skill 文档或修正 skillRefs。`,
               );
             }
           }
@@ -807,28 +1183,53 @@ export class SharedWikiStore {
             const assetAbs = path.join(this.rootDir, asset.archivedRelPath);
             if (!(await pathExists(assetAbs))) {
               throw new Error(
-                `Staged card "${fileId}" references missing archived asset "${asset.archivedRelPath}". Organize commit aborted.`,
+                `卡片 "${fileId}" 引用了不存在的归档文件 "${asset.archivedRelPath}"。请使用系统归档提供的真实 archivedRelPath。`,
               );
             }
           }
 
-          stagedCards.set(fileId, { meta: parsed.meta, markdown: raw });
+          stagedCards.set(fileId, {
+            meta: parsed.meta,
+            problem: parsed.problem,
+            solution: parsed.solution,
+            effect: parsed.effect,
+            evidence: parsed.evidence,
+            markdown: raw,
+          });
         }
       }
 
-      // 3. Reconcile staged state with concurrent live changes since `baseVersion`.
+      // 3. Collect & parse staged concepts
+      const stagedConcepts = new Map<string, { meta: WikiConceptMeta; markdown: string }>();
+      if (await pathExists(stagingConceptsDir)) {
+        const conceptFiles = await readdir(stagingConceptsDir);
+        for (const file of conceptFiles) {
+          if (!file.endsWith(".md")) continue;
+          const slug = normalizeSlug(file.slice(0, -3));
+          const raw = await readFile(path.join(stagingConceptsDir, file), "utf8");
+          if (!raw.trim()) {
+            throw new Error(`概念页 "concepts/${slug}.md" 内容不能为空。`);
+          }
+          const parsed = parseConceptMarkdown(raw, slug);
+          stagedConcepts.set(slug, { meta: parsed.meta, markdown: raw });
+        }
+      }
+
+      // 4. Reconcile cards with any concurrent live changes since baseVersion
       const preservedConcurrentCards: string[] = [];
       const conflicts: Array<{ cardId: string; reason: string }> = [];
-      const mergedOrUpdatedCards: string[] = [];
+      const createdOrUpdatedCards: string[] = [];
       const removedCards: string[] = [];
       const updatedSkills: string[] = [];
+      const updatedConcepts: string[] = [];
+      const removedConcepts: string[] = [];
       const now = new Date().toISOString();
 
       const nextCards: Record<string, WikiCardMeta> = {};
       const cardsToWrite: Array<{ id: string; markdown: string }> = [];
       const cardsToDelete: string[] = [];
 
-      // Keep cards inserted concurrently after snapshot creation.
+      // Keep cards inserted concurrently after snapshot creation
       for (const [liveId, liveMeta] of Object.entries(liveRegistry.cards)) {
         if (!(liveId in snapshot.snapshotCardVersions)) {
           nextCards[liveId] = liveMeta;
@@ -836,7 +1237,6 @@ export class SharedWikiStore {
         }
       }
 
-      // Reconcile every card present in the snapshot or newly created by organizer.
       const allStagedAndSnapshotIds = new Set<string>([
         ...Object.keys(snapshot.snapshotCardVersions),
         ...stagedCards.keys(),
@@ -853,14 +1253,12 @@ export class SharedWikiStore {
           liveMeta.version !== snapshotVersion;
 
         if (!staged) {
-          // Organizer removed this card (e.g., merged into a canonical card).
           if (changedConcurrentlyInLive) {
-            // Live card was updated concurrently while organizer tried to delete/merge it -> preserve live.
             nextCards[cardId] = liveMeta;
             conflicts.push({
               cardId,
               reason:
-                "Card was updated concurrently during organize; preserved live version instead of removing.",
+                "Card was updated concurrently during staging run; preserved live version instead of removing.",
             });
           } else if (liveMeta) {
             cardsToDelete.push(cardId);
@@ -874,19 +1272,11 @@ export class SharedWikiStore {
           conflicts.push({
             cardId,
             reason:
-              "Card was updated concurrently during organize; preserved newer live version.",
+              "Card was updated concurrently during staging run; preserved newer live version.",
           });
           continue;
         }
 
-        // Either unchanged, updated by organizer, or newly synthesized canonical merged card.
-        const bumpedMeta: WikiCardMeta = {
-          ...staged.meta,
-          version: Math.max(staged.meta.version, (liveMeta?.version ?? 0) + 1),
-          updatedAt: now,
-        };
-
-        // Check if actual content changed compared to live card.
         let contentChanged = !liveMeta;
         if (liveMeta) {
           const livePath = path.join(this.cardsDir, `${cardId}.md`);
@@ -897,23 +1287,80 @@ export class SharedWikiStore {
         }
 
         if (contentChanged) {
-          const reparsed = parseAndValidateCardMarkdown(staged.markdown, cardId);
+          const bumpedMeta: WikiCardMeta = {
+            ...staged.meta,
+            summary:
+              staged.meta.summary?.trim() ||
+              buildCardSummary(staged.problem, staged.effect),
+            createdAt: liveMeta?.createdAt ?? staged.meta.createdAt ?? now,
+            updatedAt: now,
+            version: Math.max(staged.meta.version, (liveMeta?.version ?? 0) + 1),
+          };
           const finalMd = renderCardMarkdown({
             meta: bumpedMeta,
-            problem: reparsed.problem,
-            solution: reparsed.solution,
-            effect: reparsed.effect,
-            evidence: reparsed.evidence,
+            problem: staged.problem,
+            solution: staged.solution,
+            effect: staged.effect,
+            evidence: staged.evidence,
           });
           nextCards[cardId] = bumpedMeta;
           cardsToWrite.push({ id: cardId, markdown: finalMd });
-          mergedOrUpdatedCards.push(cardId);
+          createdOrUpdatedCards.push(cardId);
         } else if (liveMeta) {
           nextCards[cardId] = liveMeta;
         }
       }
 
-      // Reconcile skills (preserve concurrently added live skills).
+      // 5. Rule check: validate all card relation targets exist in resulting nextCards!
+      for (const [cardId, meta] of Object.entries(nextCards)) {
+        for (const rel of meta.relations) {
+          if (rel.targetId === cardId) {
+            throw new Error(`卡片 "${cardId}" 的关系不能指向自身。`);
+          }
+          if (!nextCards[rel.targetId]) {
+            throw new Error(
+              `卡片 "${cardId}" 建立了指向不存在卡片 "${rel.targetId}" 的关系 (${rel.type})。请移除无效链接或修正 targetId。`,
+            );
+          }
+        }
+      }
+
+      // 6. Rule check for ingest: ensure at least one card mutated and all caller-archived files were referenced
+      if (options.requireCardMutation && createdOrUpdatedCards.length === 0) {
+        throw new Error(
+          "Wiki 写入 Agent 未新增或修改任何卡片文件（cards/*.md）。请至少创建或更新一张四段式知识卡片。",
+        );
+      }
+
+      if (
+        (options.requiredEffectAssetRelPaths && options.requiredEffectAssetRelPaths.length > 0) ||
+        (options.requiredEvidenceAssetRelPaths && options.requiredEvidenceAssetRelPaths.length > 0)
+      ) {
+        const mutatedEffectPaths = new Set<string>();
+        const mutatedEvidencePaths = new Set<string>();
+        for (const cardId of createdOrUpdatedCards) {
+          const meta = nextCards[cardId];
+          if (!meta) continue;
+          for (const a of meta.effectAssets) mutatedEffectPaths.add(a.archivedRelPath);
+          for (const a of meta.evidenceAssets) mutatedEvidencePaths.add(a.archivedRelPath);
+        }
+        for (const reqPath of options.requiredEffectAssetRelPaths ?? []) {
+          if (!mutatedEffectPaths.has(reqPath)) {
+            throw new Error(
+              `本次传入的效果归档文件 "${reqPath}" 未被任何新增/修改卡片的 effectAssets 引用。请将其写入卡片的 effectAssets 与「## 效果」部分。`,
+            );
+          }
+        }
+        for (const reqPath of options.requiredEvidenceAssetRelPaths ?? []) {
+          if (!mutatedEvidencePaths.has(reqPath)) {
+            throw new Error(
+              `本次传入的证据归档文件 "${reqPath}" 未被任何新增/修改卡片的 evidenceAssets 引用。请将其写入卡片的 evidenceAssets 与「## 证据」部分。`,
+            );
+          }
+        }
+      }
+
+      // 7. Reconcile skills (preserve concurrently added live skills)
       const nextSkills: Record<string, WikiSkillMeta> = { ...liveRegistry.skills };
       const skillsToWrite: Array<{ slug: string; markdown: string }> = [];
       for (const [slug, stagedSkill] of stagedSkills.entries()) {
@@ -928,7 +1375,62 @@ export class SharedWikiStore {
         }
       }
 
-      // 4. Commit all file writes atomically.
+      // 8. Reconcile concepts (preserve concurrently added live concepts; filter concept cardIds to valid cards)
+      const nextConcepts: Record<string, WikiConceptMeta> = {};
+      const conceptsToWrite: Array<{ slug: string; markdown: string }> = [];
+      const conceptsToDelete: string[] = [];
+
+      for (const [liveSlug, liveConcept] of Object.entries(liveRegistry.concepts)) {
+        if (!(liveSlug in snapshot.snapshotConceptUpdatedAt)) {
+          nextConcepts[liveSlug] = liveConcept;
+        }
+      }
+
+      const allConceptSlugs = new Set<string>([
+        ...Object.keys(snapshot.snapshotConceptUpdatedAt),
+        ...stagedConcepts.keys(),
+      ]);
+
+      for (const slug of allConceptSlugs) {
+        const stagedConcept = stagedConcepts.get(slug);
+        const liveConcept = liveRegistry.concepts[slug];
+        if (!stagedConcept) {
+          if (liveConcept) {
+            conceptsToDelete.push(slug);
+            removedConcepts.push(slug);
+          }
+          continue;
+        }
+        // Validate concept skillRefs exist
+        for (const sk of stagedConcept.meta.skillRefs) {
+          if (!nextSkills[sk]) {
+            throw new Error(
+              `概念页 "concepts/${slug}.md" 引用了不存在的 skill "${sk}"。`,
+            );
+          }
+        }
+        // Validate concept cardIds exist
+        for (const cid of stagedConcept.meta.cardIds) {
+          if (!nextCards[cid]) {
+            throw new Error(
+              `概念页 "concepts/${slug}.md" 引用了不存在的卡片 "${cid}"。`,
+            );
+          }
+        }
+        const liveConceptPath = path.join(this.conceptsDir, `${slug}.md`);
+        const liveContent = (await pathExists(liveConceptPath))
+          ? await readFile(liveConceptPath, "utf8")
+          : "";
+        if (liveContent.trim() !== stagedConcept.markdown.trim()) {
+          nextConcepts[slug] = { ...stagedConcept.meta, updatedAt: now };
+          conceptsToWrite.push({ slug, markdown: stagedConcept.markdown });
+          updatedConcepts.push(slug);
+        } else if (liveConcept) {
+          nextConcepts[slug] = liveConcept;
+        }
+      }
+
+      // 9. Commit all validated file writes atomically
       for (const skill of skillsToWrite) {
         await atomicWriteFile(path.join(this.skillsDir, skill.slug, "SKILL.md"), skill.markdown);
       }
@@ -938,31 +1440,58 @@ export class SharedWikiStore {
       for (const cardId of cardsToDelete) {
         await rm(path.join(this.cardsDir, `${cardId}.md`), { force: true });
       }
+      for (const concept of conceptsToWrite) {
+        await atomicWriteFile(
+          path.join(this.conceptsDir, `${concept.slug}.md`),
+          concept.markdown,
+        );
+      }
+      for (const slug of conceptsToDelete) {
+        await rm(path.join(this.conceptsDir, `${slug}.md`), { force: true });
+      }
 
       liveRegistry.cards = nextCards;
+      liveRegistry.concepts = nextConcepts;
       liveRegistry.skills = nextSkills;
       liveRegistry.version += 1;
       liveRegistry.updatedAt = now;
-      liveRegistry.lastOrganizedAt = now;
-      liveRegistry.cardsSinceLastOrganize = preservedConcurrentCards.length;
+      if (options.resetOrganizeCounter) {
+        liveRegistry.lastOrganizedAt = now;
+        liveRegistry.cardsSinceLastOrganize = preservedConcurrentCards.length;
+      } else {
+        liveRegistry.cardsSinceLastOrganize += createdOrUpdatedCards.length;
+      }
       rebuildReverseMaps(liveRegistry);
 
       await atomicWriteJson(this.registryPath, liveRegistry);
       await atomicWriteFile(this.indexPath, renderIndexMarkdown(liveRegistry));
 
-      const summary = `Organize ${snapshot.runId} committed (v${liveRegistry.version}): updated/merged=${mergedOrUpdatedCards.length}, removed=${removedCards.length}, skillsUpdated=${updatedSkills.length}, preservedConcurrent=${preservedConcurrentCards.length}, conflicts=${conflicts.length}`;
-      await this.appendLogUnlocked(`ORGANIZE_COMMIT ${summary}`);
+      const summary = `${options.logAction.toUpperCase()} ${snapshot.runId} committed (v${liveRegistry.version}): cardsUpdated=${createdOrUpdatedCards.length}, cardsRemoved=${removedCards.length}, conceptsUpdated=${updatedConcepts.length}, skillsUpdated=${updatedSkills.length}, preservedConcurrent=${preservedConcurrentCards.length}, conflicts=${conflicts.length}`;
+      await this.appendLogUnlocked(options.logAction, options.logTitle, summary);
 
       return {
         committed: true,
         newVersion: liveRegistry.version,
-        mergedOrUpdatedCards,
+        createdOrUpdatedCards,
         removedCards,
+        updatedConcepts,
+        removedConcepts,
+        updatedSkills,
         preservedConcurrentCards,
         conflicts,
-        updatedSkills,
+        cardsSinceLastOrganize: liveRegistry.cardsSinceLastOrganize,
+        lastOrganizedAt: liveRegistry.lastOrganizedAt,
         summary,
       };
+    });
+  }
+
+  /** Backward-compatible organize commit helper. */
+  async commitOrganizeSnapshot(snapshot: StagingSnapshot): Promise<StagingCommitResult> {
+    return this.commitStagingSnapshot(snapshot, {
+      logAction: "organize",
+      logTitle: `Organize run ${snapshot.runId}`,
+      resetOrganizeCounter: true,
     });
   }
 }

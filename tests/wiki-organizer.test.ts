@@ -49,6 +49,7 @@ describe("SharedWikiStore organize snapshot, concurrent insert preservation, and
       effectFiles: [{ path: effectFile, description: "error rate json" }],
       evidence: "Replay load test passed",
       evidenceFiles: [{ path: evidenceFile, description: "replay log" }],
+      relations: [],
       relatedCards: [],
       mergedFrom: [],
     });
@@ -67,6 +68,7 @@ describe("SharedWikiStore organize snapshot, concurrent insert preservation, and
       effectFiles: [{ path: effectFile, description: "same error rate json" }],
       evidence: "Replay load test passed",
       evidenceFiles: [{ path: evidenceFile, description: "same replay log" }],
+      relations: [],
       relatedCards: [],
       mergedFrom: [],
     });
@@ -75,6 +77,7 @@ describe("SharedWikiStore organize snapshot, concurrent insert preservation, and
     const snapshot = await store.createOrganizeSnapshot("org-test-1");
     expect(snapshot.mergeCandidates.some((g) => g.reason === "shared-asset")).toBe(true);
     expect(snapshot.mergeCandidates.some((g) => g.reason === "shared-skill")).toBe(true);
+    expect(snapshot.lintHints.orphanCardIds.sort()).toEqual(["card-alpha", "card-beta"]);
 
     // Concurrent insert from another project while organize is running!
     const concurrentCard = await store.insertCard({
@@ -91,6 +94,7 @@ describe("SharedWikiStore organize snapshot, concurrent insert preservation, and
       effectFiles: [{ path: effectFile, description: "warmup metrics" }],
       evidence: "Startup log verified",
       evidenceFiles: [{ path: evidenceFile, description: "startup log" }],
+      relations: [],
       relatedCards: [],
       mergedFrom: [],
     });
@@ -121,7 +125,7 @@ describe("SharedWikiStore organize snapshot, concurrent insert preservation, and
     // Phase 3: atomic commit
     const commitRes = await store.commitOrganizeSnapshot(snapshot);
     expect(commitRes.committed).toBe(true);
-    expect(commitRes.mergedOrUpdatedCards).toContain("card-merged");
+    expect(commitRes.createdOrUpdatedCards).toContain("card-merged");
     expect(commitRes.removedCards.sort()).toEqual(["card-alpha", "card-beta"]);
     expect(commitRes.preservedConcurrentCards).toEqual([concurrentCard.card.id]);
     expect(commitRes.conflicts).toHaveLength(0);
@@ -151,6 +155,7 @@ describe("SharedWikiStore organize snapshot, concurrent insert preservation, and
       effectFiles: [{ path: effectFile, description: "eff" }],
       evidence: "Evidence A",
       evidenceFiles: [{ path: evidenceFile, description: "evi" }],
+      relations: [],
       relatedCards: [],
       mergedFrom: [],
     });
@@ -170,7 +175,7 @@ describe("SharedWikiStore organize snapshot, concurrent insert preservation, and
     expect(liveCard).toContain("## 问题");
   });
 
-  it("exposes ONLY query & insert tools over MCP HTTP and NEVER exposes any organize tool", async () => {
+  it("exposes ONLY query/ingest/read tools over MCP HTTP and NEVER exposes any organize tool", async () => {
     const store = new SharedWikiStore(wikiDir);
     await store.init();
     const host = new WikiMcpHttpHost(() => store);
@@ -192,20 +197,20 @@ describe("SharedWikiStore organize snapshot, concurrent insert preservation, and
       });
       expect(response.status).toBe(200);
       const bodyText = await response.text();
-      // Streamable HTTP may reply as JSON or SSE `data: {...}`
-      const jsonLine = bodyText
-        .split("\n")
-        .find((line) => line.startsWith("data: "))
-        ?.slice(6) ?? bodyText;
+      const jsonLine =
+        bodyText
+          .split("\n")
+          .find((line) => line.startsWith("data: "))
+          ?.slice(6) ?? bodyText;
       const parsed = JSON.parse(jsonLine) as {
         result: { tools: Array<{ name: string }> };
       };
       const toolNames = parsed.result.tools.map((t) => t.name).sort();
       expect(toolNames).toEqual([
-        "wiki_create_skill",
         "wiki_get_card",
+        "wiki_get_concept",
         "wiki_get_skill",
-        "wiki_insert_card",
+        "wiki_ingest",
         "wiki_list_index",
         "wiki_query",
       ]);
