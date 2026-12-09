@@ -1,0 +1,706 @@
+import {
+  type PluginScreenProps,
+  usePaseo,
+  useRpc,
+} from "@getpaseo/plugin/client";
+import { Markdown, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
+import { useCallback, useEffect, useState } from "react";
+import { Pressable, Text, View } from "react-native";
+import {
+  getProjectInstallStatus,
+  getWikiCardDetail,
+  getWikiOverview,
+  installToProject,
+  listInstalledProjects,
+  listWorkflows,
+  queryWikiCards,
+  triggerWikiOrganize,
+} from "../../shared/rpc.js";
+import type {
+  ProjectInstallStatus,
+  WikiCardMeta,
+  WikiOverview,
+  WikiSkillMeta,
+  WorkflowRun,
+} from "../../shared/types.js";
+import {
+  RsiBadge,
+  RsiButton,
+  RsiCard,
+  RsiInput,
+  RsiSectionTitle,
+  RsiStatTile,
+} from "../components/common.js";
+
+type DashboardTab = "workflows" | "projects" | "wiki";
+
+interface RegisteredProjectItem {
+  id: string;
+  displayName: string;
+  rootPath: string;
+  installStatus: ProjectInstallStatus | null;
+}
+
+export function RsiDashboardScreen({ theme, layout, navigation }: PluginScreenProps) {
+  const paseo = usePaseo();
+  const toast = useToast();
+
+  const callListWorkflows = useRpc(listWorkflows);
+  const callListInstalled = useRpc(listInstalledProjects);
+  const callInstallStatus = useRpc(getProjectInstallStatus);
+  const callInstall = useRpc(installToProject);
+  const callWikiOverview = useRpc(getWikiOverview);
+  const callQueryWiki = useRpc(queryWikiCards);
+  const callCardDetail = useRpc(getWikiCardDetail);
+  const callTriggerOrganize = useRpc(triggerWikiOrganize);
+
+  const [tab, setTab] = useState<DashboardTab>("workflows");
+  const [busy, setBusy] = useState(false);
+
+  // Tab 1: Workflows
+  const [runs, setRuns] = useState<WorkflowRun[]>([]);
+
+  // Tab 2: Projects
+  const [projects, setProjects] = useState<RegisteredProjectItem[]>([]);
+  const [installedOnly, setInstalledOnly] = useState<ProjectInstallStatus[]>([]);
+  const [manualProjectPath, setManualProjectPath] = useState("");
+
+  // Tab 3: Shared LLM Wiki
+  const [wikiOverview, setWikiOverview] = useState<WikiOverview | null>(null);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [cards, setCards] = useState<WikiCardMeta[]>([]);
+  const [skills, setSkills] = useState<WikiSkillMeta[]>([]);
+  const [selectedCardDetail, setSelectedCardDetail] = useState<{
+    meta: WikiCardMeta;
+    markdown: string;
+    skills: Array<{ slug: string; title: string; relPath: string; markdown: string }>;
+  } | null>(null);
+
+  const loadWorkflows = useCallback(async () => {
+    const res = await callListWorkflows({});
+    setRuns(res.runs);
+  }, [callListWorkflows]);
+
+  const loadProjects = useCallback(async () => {
+    const [paseoProjects, installed] = await Promise.all([
+      paseo.projects.list(),
+      callListInstalled({}),
+    ]);
+    setInstalledOnly(installed.projects);
+
+    const enriched = await Promise.all(
+      paseoProjects.projects.map(async (proj) => {
+        const rootPath = proj.projectRootPath ?? "";
+        let status: ProjectInstallStatus | null = null;
+        if (rootPath) {
+          try {
+            status = await callInstallStatus({ projectRootPath: rootPath });
+          } catch {
+            status = null;
+          }
+        }
+        return {
+          id: proj.projectId,
+          displayName: proj.projectDisplayName || rootPath,
+          rootPath,
+          installStatus: status,
+        };
+      }),
+    );
+    setProjects(enriched);
+  }, [paseo, callListInstalled, callInstallStatus]);
+
+  const loadWiki = useCallback(
+    async (queryText?: string) => {
+      const [overview, queried] = await Promise.all([
+        callWikiOverview({}),
+        callQueryWiki({ query: queryText ?? searchQuery, limit: 30 }),
+      ]);
+      setWikiOverview(overview);
+      setCards(queried.cards);
+      setSkills(queried.skills);
+    },
+    [callWikiOverview, callQueryWiki, searchQuery],
+  );
+
+  const refreshActiveTab = useCallback(async () => {
+    setBusy(true);
+    try {
+      if (tab === "workflows") await loadWorkflows();
+      else if (tab === "projects") await loadProjects();
+      else await loadWiki();
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  }, [tab, loadWorkflows, loadProjects, loadWiki, toast]);
+
+  useEffect(() => {
+    void refreshActiveTab();
+  }, [refreshActiveTab]);
+
+  const handleInstallPath = async (targetPath: string) => {
+    if (!targetPath.trim()) {
+      toast.error("请输入有效的项目绝对路径。");
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await callInstall({ projectRootPath: targetPath.trim() });
+      toast.show(res.message, { variant: "success" });
+      await loadProjects();
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleOpenCard = async (cardId: string) => {
+    setBusy(true);
+    try {
+      const detail = await callCardDetail({ cardId });
+      setSelectedCardDetail(detail);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleManualOrganize = async () => {
+    setBusy(true);
+    try {
+      const res = await callTriggerOrganize({});
+      toast.show(`已创建 Wiki 整理工作区（${res.run.runId}），完成后将自动原子合并`, {
+        variant: "success",
+      });
+      await loadWiki();
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const tabItems: Array<{ id: DashboardTab; label: string }> = [
+    { id: "workflows", label: "工作流总览" },
+    { id: "projects", label: "项目安装" },
+    { id: "wiki", label: "共享 LLM Wiki" },
+  ];
+
+  return (
+    <ScrollView
+      style={{ flex: 1, backgroundColor: theme.colors.surface0 }}
+      contentContainerStyle={{
+        padding: layout.compact ? 14 : 24,
+        gap: 16,
+      }}
+    >
+      <RsiSectionTitle
+        theme={theme}
+        title="RSI Workflow"
+        subtitle="主会话 <-> Worker <-> Verifier 工作区编排与多项目共享原子 LLM Wiki"
+        trailing={
+          <RsiButton
+            theme={theme}
+            label={busy ? "加载中..." : "刷新"}
+            icon="RefreshCw"
+            variant="secondary"
+            disabled={busy}
+            onPress={() => void refreshActiveTab()}
+          />
+        }
+      />
+
+      {/* Tab Bar */}
+      <View
+        style={{
+          flexDirection: "row",
+          gap: 8,
+          backgroundColor: theme.colors.surface1,
+          padding: 4,
+          borderRadius: 10,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+        }}
+      >
+        {tabItems.map((item) => {
+          const active = tab === item.id;
+          return (
+            <Pressable
+              key={item.id}
+              onPress={() => setTab(item.id)}
+              style={{
+                flex: 1,
+                paddingVertical: 8,
+                paddingHorizontal: 10,
+                borderRadius: 8,
+                backgroundColor: active ? theme.colors.accent : "transparent",
+                alignItems: "center",
+              }}
+            >
+              <Text
+                style={{
+                  color: active ? theme.colors.accentForeground : theme.colors.foreground,
+                  fontSize: 13,
+                  fontWeight: "600",
+                }}
+              >
+                {item.label}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
+
+      {/* TAB 1: WORKFLOWS */}
+      {tab === "workflows" ? (
+        <View style={{ gap: 12 }}>
+          {runs.length === 0 ? (
+            <RsiCard theme={theme}>
+              <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600" }}>
+                暂无活跃的 RSI 工作流
+              </Text>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
+                请先在「项目安装」中给目标项目写入 CLAUDE.md，然后进入该项目的主会话工作区，打开右上角「RSI 面板」确认任务与验收详情并启动 Worker & Verifier。
+              </Text>
+            </RsiCard>
+          ) : (
+            runs.map((run) => (
+              <RsiCard key={run.runId} theme={theme}>
+                <View
+                  style={{
+                    flexDirection: "row",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    gap: 8,
+                  }}
+                >
+                  <View style={{ flex: 1, gap: 2 }}>
+                    <Text
+                      style={{ color: theme.colors.foreground, fontSize: 15, fontWeight: "700" }}
+                    >
+                      {run.taskTitle}
+                    </Text>
+                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                      {run.projectDisplayName} · {run.runId} · Revision v{run.taskRevision}
+                    </Text>
+                  </View>
+                  <RsiBadge
+                    theme={theme}
+                    label={run.status}
+                    tone={run.status === "completed" ? "success" : "accent"}
+                  />
+                </View>
+
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                  Worker: {run.workerBranch} ({run.workerProvider})
+                </Text>
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                  Verifier: {run.verifierBranch} ({run.verifierProvider})
+                </Text>
+
+                {navigation ? (
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                    <RsiButton
+                      theme={theme}
+                      label="打开主工作区"
+                      icon="MessageSquare"
+                      variant="secondary"
+                      onPress={() =>
+                        navigation.openWorkspace({ workspaceId: run.mainWorkspaceId })
+                      }
+                    />
+                    <RsiButton
+                      theme={theme}
+                      label="打开 Worker"
+                      icon="Hammer"
+                      variant="primary"
+                      onPress={() => navigation.openAgent({ agentId: run.workerAgentId })}
+                    />
+                    <RsiButton
+                      theme={theme}
+                      label="打开 Verifier"
+                      icon="ShieldCheck"
+                      variant="secondary"
+                      onPress={() => navigation.openAgent({ agentId: run.verifierAgentId })}
+                    />
+                  </View>
+                ) : null}
+              </RsiCard>
+            ))
+          )}
+        </View>
+      ) : null}
+
+      {/* TAB 2: PROJECT INSTALL */}
+      {tab === "projects" ? (
+        <View style={{ gap: 12 }}>
+          <RsiCard theme={theme}>
+            <Text style={{ color: theme.colors.foreground, fontSize: 15, fontWeight: "700" }}>
+              手动安装到任意本地项目
+            </Text>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+              安装时如项目目录已存在 CLAUDE.md，会先自动备份为 CLAUDE.md.bak（已有备份则带时间戳）再覆盖写入 RSI Workflow 指南。
+            </Text>
+            <RsiInput
+              theme={theme}
+              label="项目根目录绝对路径"
+              value={manualProjectPath}
+              onChangeText={setManualProjectPath}
+              placeholder="/home/liu/projects/my-project"
+            />
+            <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
+              <RsiButton
+                theme={theme}
+                label="安装 CLAUDE.md 到该项目"
+                icon="Download"
+                disabled={busy}
+                onPress={() => void handleInstallPath(manualProjectPath)}
+              />
+            </View>
+          </RsiCard>
+
+          <RsiCard theme={theme}>
+            <Text style={{ color: theme.colors.foreground, fontSize: 15, fontWeight: "700" }}>
+              Paseo 已注册项目 ({projects.length})
+            </Text>
+            {projects.length === 0 ? (
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                暂无 Paseo 已注册项目，可在上方输入路径安装。
+              </Text>
+            ) : (
+              projects.map((proj) => (
+                <View
+                  key={proj.id}
+                  style={{
+                    paddingVertical: 10,
+                    borderTopWidth: 1,
+                    borderTopColor: theme.colors.border,
+                    flexDirection: layout.compact ? "column" : "row",
+                    justifyContent: "space-between",
+                    alignItems: layout.compact ? "flex-start" : "center",
+                    gap: 8,
+                  }}
+                >
+                  <View style={{ flex: 1, gap: 2 }}>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                      <Text
+                        style={{
+                          color: theme.colors.foreground,
+                          fontSize: 14,
+                          fontWeight: "600",
+                        }}
+                      >
+                        {proj.displayName}
+                      </Text>
+                      <RsiBadge
+                        theme={theme}
+                        label={proj.installStatus?.installed ? "已安装" : "未安装"}
+                        tone={proj.installStatus?.installed ? "success" : "neutral"}
+                      />
+                    </View>
+                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                      {proj.rootPath}
+                    </Text>
+                  </View>
+                  <RsiButton
+                    theme={theme}
+                    label={proj.installStatus?.installed ? "重新安装" : "安装到项目"}
+                    icon="FileCheck"
+                    variant={proj.installStatus?.installed ? "secondary" : "primary"}
+                    disabled={busy || !proj.rootPath}
+                    onPress={() => void handleInstallPath(proj.rootPath)}
+                  />
+                </View>
+              ))
+            )}
+          </RsiCard>
+
+          {installedOnly.length > 0 ? (
+            <RsiCard theme={theme}>
+              <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600" }}>
+                已记录安装项目 ({installedOnly.length})
+              </Text>
+              {installedOnly.map((item) => (
+                <Text
+                  key={item.projectRootPath}
+                  style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}
+                >
+                  • {item.projectRootPath}
+                  {item.hasBackup ? ` (已备份: ${item.backupPath})` : ""}
+                </Text>
+              ))}
+            </RsiCard>
+          ) : null}
+        </View>
+      ) : null}
+
+      {/* TAB 3: SHARED LLM WIKI */}
+      {tab === "wiki" ? (
+        <View style={{ gap: 12 }}>
+          {wikiOverview ? (
+            <RsiCard theme={theme}>
+              <View
+                style={{
+                  flexDirection: layout.compact ? "column" : "row",
+                  justifyContent: "space-between",
+                  alignItems: layout.compact ? "flex-start" : "center",
+                  gap: 10,
+                }}
+              >
+                <View style={{ flex: 1, gap: 3 }}>
+                  <Text
+                    style={{ color: theme.colors.foreground, fontSize: 15, fontWeight: "700" }}
+                  >
+                    多项目共享 LLM Wiki (v{wikiOverview.version})
+                  </Text>
+                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                    目录: {wikiOverview.wikiRoot}
+                  </Text>
+                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                    内嵌 MCP (仅查询/插入，不暴露整理): {wikiOverview.mcpUrl}
+                  </Text>
+                </View>
+                <RsiButton
+                  theme={theme}
+                  label={
+                    wikiOverview.activeOrganizeRun?.status === "running"
+                      ? "整理进行中..."
+                      : "手动触发 Wiki 整理"
+                  }
+                  icon="Sparkles"
+                  disabled={busy || wikiOverview.activeOrganizeRun?.status === "running"}
+                  onPress={() => void handleManualOrganize()}
+                />
+              </View>
+
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                <RsiStatTile theme={theme} label="知识卡片" value={wikiOverview.cardCount} />
+                <RsiStatTile theme={theme} label="Skills 文档" value={wikiOverview.skillCount} />
+                <RsiStatTile theme={theme} label="归档文件" value={wikiOverview.assetCount} />
+                <RsiStatTile
+                  theme={theme}
+                  label="待整理新卡"
+                  value={`${wikiOverview.cardsSinceLastOrganize}/${wikiOverview.autoOrganizeCardThreshold}`}
+                />
+                <RsiStatTile
+                  theme={theme}
+                  label="候选合并组"
+                  value={wikiOverview.mergeCandidateGroupCount}
+                />
+              </View>
+
+              {wikiOverview.activeOrganizeRun ? (
+                <View
+                  style={{
+                    padding: 10,
+                    borderRadius: 8,
+                    backgroundColor: theme.colors.surface2,
+                    flexDirection: "row",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    gap: 8,
+                  }}
+                >
+                  <View style={{ flex: 1, gap: 2 }}>
+                    <Text
+                      style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}
+                    >
+                      当前整理任务：{wikiOverview.activeOrganizeRun.runId} (
+                      {wikiOverview.activeOrganizeRun.trigger})
+                    </Text>
+                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                      状态：{wikiOverview.activeOrganizeRun.status} · 候选合并组：
+                      {wikiOverview.activeOrganizeRun.candidateGroupCount}
+                    </Text>
+                  </View>
+                  {navigation && wikiOverview.activeOrganizeRun.agentId ? (
+                    <RsiButton
+                      theme={theme}
+                      label="查看整理会话"
+                      variant="secondary"
+                      onPress={() =>
+                        navigation.openAgent({
+                          agentId: wikiOverview.activeOrganizeRun!.agentId!,
+                        })
+                      }
+                    />
+                  ) : null}
+                </View>
+              ) : null}
+
+              {wikiOverview.recentOrganizeRuns.length > 0 ? (
+                <View style={{ gap: 4 }}>
+                  <Text
+                    style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}
+                  >
+                    最近整理记录
+                  </Text>
+                  {wikiOverview.recentOrganizeRuns.slice(0, 5).map((r) => (
+                    <Text
+                      key={r.runId}
+                      style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}
+                    >
+                      • [{r.status}] {r.runId} ({r.trigger}) — {r.summary ?? r.error ?? "进行中"}
+                    </Text>
+                  ))}
+                </View>
+              ) : null}
+            </RsiCard>
+          ) : null}
+
+          {/* Search & Card List */}
+          <RsiCard theme={theme}>
+            <View style={{ flexDirection: "row", gap: 8, alignItems: "flex-end" }}>
+              <View style={{ flex: 1 }}>
+                <RsiInput
+                  theme={theme}
+                  label="检索共享知识卡片与 Skills"
+                  value={searchQuery}
+                  onChangeText={setSearchQuery}
+                  placeholder="输入关键词、项目名或 skill 名称..."
+                />
+              </View>
+              <RsiButton
+                theme={theme}
+                label="检索"
+                icon="Search"
+                disabled={busy}
+                onPress={() => void loadWiki(searchQuery)}
+              />
+            </View>
+
+            {skills.length > 0 ? (
+              <View style={{ gap: 4 }}>
+                <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
+                  Wiki Skills ({skills.length})
+                </Text>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                  {skills.map((s) => (
+                    <RsiBadge key={s.slug} theme={theme} label={`skill:${s.slug}`} tone="accent" />
+                  ))}
+                </View>
+              </View>
+            ) : null}
+
+            <View style={{ gap: 8 }}>
+              <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
+                知识卡片 ({cards.length})
+              </Text>
+              {cards.length === 0 ? (
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                  暂无匹配的知识卡片。verifier 与 worker 验证归档后会自动出现在这里。
+                </Text>
+              ) : (
+                cards.map((card) => (
+                  <Pressable
+                    key={card.id}
+                    onPress={() => void handleOpenCard(card.id)}
+                    style={{
+                      padding: 10,
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor:
+                        selectedCardDetail?.meta.id === card.id
+                          ? theme.colors.accent
+                          : theme.colors.border,
+                      backgroundColor: theme.colors.surface0,
+                      gap: 4,
+                    }}
+                  >
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        gap: 8,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          color: theme.colors.foreground,
+                          fontSize: 13,
+                          fontWeight: "600",
+                          flex: 1,
+                        }}
+                      >
+                        {card.title}
+                      </Text>
+                      <RsiBadge theme={theme} label={card.authorRole} tone="neutral" />
+                    </View>
+                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                      {card.summary}
+                    </Text>
+                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                      项目: {card.project} · Skills: {card.skillRefs.join(", ")} · 效果文件:{" "}
+                      {card.effectAssets.length} · 证据文件: {card.evidenceAssets.length}
+                    </Text>
+                  </Pressable>
+                ))
+              )}
+            </View>
+          </RsiCard>
+
+          {selectedCardDetail ? (
+            <RsiCard theme={theme}>
+              <View
+                style={{
+                  flexDirection: "row",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                }}
+              >
+                <Text style={{ color: theme.colors.foreground, fontSize: 15, fontWeight: "700" }}>
+                  卡片详情：{selectedCardDetail.meta.title}
+                </Text>
+                <RsiButton
+                  theme={theme}
+                  label="关闭"
+                  variant="secondary"
+                  onPress={() => setSelectedCardDetail(null)}
+                />
+              </View>
+              <Markdown>{selectedCardDetail.markdown}</Markdown>
+              {selectedCardDetail.skills.length > 0 ? (
+                <View style={{ gap: 8, marginTop: 8 }}>
+                  <Text
+                    style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "700" }}
+                  >
+                    关联 Skill 文档
+                  </Text>
+                  {selectedCardDetail.skills.map((sk) => (
+                    <View
+                      key={sk.slug}
+                      style={{
+                        padding: 10,
+                        borderRadius: 8,
+                        backgroundColor: theme.colors.surface0,
+                        borderWidth: 1,
+                        borderColor: theme.colors.border,
+                        gap: 6,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          color: theme.colors.foreground,
+                          fontSize: 13,
+                          fontWeight: "600",
+                        }}
+                      >
+                        {sk.title} ({sk.relPath})
+                      </Text>
+                      <Markdown>{sk.markdown}</Markdown>
+                    </View>
+                  ))}
+                </View>
+              ) : null}
+            </RsiCard>
+          ) : null}
+        </View>
+      ) : null}
+    </ScrollView>
+  );
+}

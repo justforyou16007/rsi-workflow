@@ -1,0 +1,39 @@
+{
+  "name": "rsi-workflow",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "description": "Paseo plugin for RSI Workflow (Main <-> Worker <-> Verifier) with a shared atomic LLM Wiki MCP server",
+  "files": [
+    "paseo-plugin.json",
+    "index.client.tsx",
+    "index.server.ts",
+    "client/",
+    "server/",
+    "shared/",
+    "mcp-stdio/",
+    "README.md"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "audit:client": "rg -n 'document\\.|window\\.|localStorage|navigator\\.|<[a-z]+[ >]|className=|onClick=' client/ || true",
+    "mcp:stdio": "tsx mcp-stdio/wiki-stdio-server.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2"
+  },
+  "devDependencies": {
+    "@getpaseo/client": "0.20.2",
+    "@getpaseo/plugin": "0.20.2",
+    "@getpaseo/protocol": "0.20.2",
+    "@types/node": "^22.0.0",
+    "@types/react": "~19.1.0",
+    "react": "19.1.0",
+    "react-native": "0.81.5",
+    "tsx": "^4.19.0",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.6",
+    "zod": "4.4.3"
+  }
+}
