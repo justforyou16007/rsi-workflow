@@ -1,5 +1,5 @@
-import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
+import type { ServerPaseoApi } from "./server/paseo-types.js";
 import {
   getProjectInstallStatus,
   getWikiCardDetail,
@@ -28,7 +28,7 @@ export default function contribute(server: PluginServerContext) {
   const settingsHandle = server.registerSettings(rsiSettings);
   let cachedSettings: RsiSettingsValues = { ...DEFAULT_SETTINGS };
   let wikiStore = new SharedWikiStore(cachedSettings.wikiRoot);
-  let latestPaseoApi: PaseoApi | null = null;
+  let latestPaseoApi: ServerPaseoApi | null = null;
 
   const getSettings = async (): Promise<RsiSettingsValues> => {
     const state = await settingsHandle.read();

@@ -1,6 +1,6 @@
 {
   "name": "rsi-workflow",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "private": true,
   "type": "module",
   "description": "Paseo plugin for RSI Workflow (Main <-> Worker <-> Verifier) with a shared atomic LLM Wiki MCP server",
@@ -19,9 +19,6 @@
     "test": "vitest run",
     "audit:client": "rg -n 'document\\.|window\\.|localStorage|navigator\\.|<[a-z]+[ >]|className=|onClick=' client/ || true",
     "mcp:stdio": "tsx mcp-stdio/wiki-stdio-server.ts"
-  },
-  "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.2"
   },
   "devDependencies": {
     "@getpaseo/client": "0.20.2",

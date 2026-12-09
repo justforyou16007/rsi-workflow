@@ -3,8 +3,5 @@
   "description": "RSI Workflow: Main <-> Worker <-> Verifier worktree orchestration & shared atomic LLM Wiki MCP",
   "requirements": {
     "paseo": ">=0.20.0"
-  },
-  "build": [
-    ["npm", "ci", "--omit=dev"]
-  ]
+  }
 }

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type { PaseoApi } from "@getpaseo/client";
+import type { ServerPaseoApi } from "../paseo-types.js";
 import type { RsiSettingsValues } from "../../shared/settings.js";
 import type { WikiOrganizeRun } from "../../shared/types.js";
 import { atomicWriteJson, withAtomicLock } from "./lock.js";
@@ -54,7 +54,7 @@ export function buildOrganizerPrompt(snapshot: OrganizeSnapshot, wikiRoot: strin
 }
 
 async function resolveOrganizerProvider(
-  paseo: PaseoApi,
+  paseo: ServerPaseoApi,
   override?: string,
 ): Promise<string> {
   const cleaned = override?.trim();
@@ -142,7 +142,7 @@ export class WikiOrganizerService {
   }
 
   async maybeAutoTrigger(
-    paseo: PaseoApi,
+    paseo: ServerPaseoApi,
     insertInfo: {
       cardsSinceLastOrganize: number;
       lastOrganizedAt: string | null;
@@ -179,7 +179,7 @@ export class WikiOrganizerService {
    * 3. Records active run state so `agent.turn_ended` automatically commits atomically.
    */
   async triggerOrganize(
-    paseo: PaseoApi,
+    paseo: ServerPaseoApi,
     trigger: "auto-count" | "auto-interval" | "manual",
     providerOverride?: string,
   ): Promise<WikiOrganizeRun> {

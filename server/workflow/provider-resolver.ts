@@ -1,4 +1,4 @@
-import type { PaseoApi } from "@getpaseo/client";
+import type { ServerPaseoApi } from "../paseo-types.js";
 import type { RsiSettingsValues } from "../../shared/settings.js";
 
 export interface ProviderResolveInput {
@@ -18,7 +18,7 @@ export function formatProviderSpec(provider: string | null, model: string | null
 }
 
 export async function resolveRoleProvider(
-  paseo: PaseoApi,
+  paseo: ServerPaseoApi,
   input: ProviderResolveInput,
 ): Promise<string> {
   const directOverride = input.roleOverride?.trim();
@@ -50,7 +50,7 @@ export async function resolveRoleProvider(
 }
 
 export async function resolveWorkerAndVerifierProviders(
-  paseo: PaseoApi,
+  paseo: ServerPaseoApi,
   settings: RsiSettingsValues,
   params: {
     mainProvider: string | null;

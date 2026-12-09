@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { access } from "node:fs/promises";
 import path from "node:path";
-import type { PaseoApi } from "@getpaseo/client";
+import type { ServerPaseoApi } from "../paseo-types.js";
 import type { RsiSettingsValues } from "../../shared/settings.js";
 import type { WorkflowRun } from "../../shared/types.js";
 import { ProjectInstaller } from "../project/installer.js";
@@ -60,7 +60,7 @@ export class WorkflowOrchestrator {
     private readonly getSettings: () => Promise<RsiSettingsValues>,
   ) {}
 
-  async launchWorkflow(paseo: PaseoApi, input: LaunchWorkflowInput): Promise<WorkflowRun> {
+  async launchWorkflow(paseo: ServerPaseoApi, input: LaunchWorkflowInput): Promise<WorkflowRun> {
     const projectRootPath = expandHomePath(input.projectRootPath);
     await assertIsGitRepository(projectRootPath);
 
@@ -197,7 +197,7 @@ export class WorkflowOrchestrator {
    * the main session updates requirements or verification details.
    */
   async refreshTask(
-    paseo: PaseoApi,
+    paseo: ServerPaseoApi,
     input: RefreshWorkflowTaskInput,
   ): Promise<{
     run: WorkflowRun;
