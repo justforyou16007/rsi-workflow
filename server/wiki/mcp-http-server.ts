@@ -1,12 +1,11 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { z } from "zod";
-import type { ServerPaseoApi } from "../paseo-types.js";
 import {
   handleWorkflowMcpRpcMessage,
   type WorkflowMcpDeps,
   type WorkflowMcpRequestContext,
 } from "../workflow/mcp-tools.js";
-import type { WikiAgentRunner } from "./agent-runner.js";
+import { WikiIngestTxManager } from "./ingest-tx.js";
 import { SharedWikiStore } from "./store.js";
 
 export interface WikiMcpCallbacks {
@@ -15,11 +14,6 @@ export interface WikiMcpCallbacks {
     cardsSinceLastOrganize: number;
     lastOrganizedAt: string | null;
   }) => void | Promise<void>;
-}
-
-export interface WikiMcpRuntimeDeps {
-  getPaseo?: () => ServerPaseoApi | null;
-  agentRunner?: WikiAgentRunner;
 }
 
 interface McpToolDefinition {
@@ -37,21 +31,18 @@ interface JsonRpcRequest {
 }
 
 const QueryArgsSchema = z.object({
-  question: z.string().optional(),
-  query: z.string().optional(),
+  query: z.string().optional().default(""),
   project: z.string().optional(),
   skill: z.string().optional(),
   tag: z.string().optional(),
   limit: z.number().int().min(1).max(100).optional(),
 });
 
-const IngestArgsSchema = z.object({
+const BeginIngestArgsSchema = z.object({
   project: z.string().min(1, "所属项目名称不能为空"),
   authorRole: z.enum(["worker", "verifier", "manual"]).default("verifier"),
-  experience: z.string().min(1, "经验描述不能为空"),
   titleHint: z.string().optional(),
   targetCardId: z.string().optional(),
-  tags: z.array(z.string().min(1)).optional().default([]),
   effectFiles: z
     .array(
       z.object({
@@ -79,6 +70,15 @@ const IngestArgsSchema = z.object({
     .default([]),
 });
 
+const CommitIngestArgsSchema = z.object({
+  txId: z.string().min(1, "txId 不能为空"),
+  logTitle: z.string().optional(),
+});
+
+const AbortIngestArgsSchema = z.object({
+  txId: z.string().min(1, "txId 不能为空"),
+});
+
 const GetCardArgsSchema = z.object({
   cardId: z.string().min(1),
   includeSkills: z.boolean().optional().default(true),
@@ -94,200 +94,25 @@ const GetSkillArgsSchema = z.object({
 });
 
 /**
- * Builds external MCP tools for Shared LLM Wiki:
- * - `wiki_query`: Agent-driven Karpathy LLM Wiki query (index -> cards/concepts -> relation chains -> skills).
- * - `wiki_ingest`: Agent-driven Karpathy LLM Wiki ingest/update (summarize 4 sections + auto-create skills + build card relations + update concepts + rule-gate atomic commit).
- * - Read-only inspection tools (`wiki_list_index`, `wiki_get_card`, `wiki_get_concept`, `wiki_get_skill`).
+ * Builds external MCP tools for Shared LLM Wiki.
+ *
+ * All tools here are sub-100ms atomic operations executed directly by the project's
+ * own subagent (never spawning hidden Paseo workspaces or waiting on long LLM turns,
+ * so 60s MCP timeouts never happen and Paseo's workspace list stays completely clean).
+ *
  * Organize is intentionally NEVER exposed as an MCP tool.
  */
 export function buildWikiMcpTools(
   getStore: () => SharedWikiStore,
   callbacks?: WikiMcpCallbacks,
-  runtimeDeps?: WikiMcpRuntimeDeps,
 ): McpToolDefinition[] {
+  const txManager = new WikiIngestTxManager(getStore);
+
   return [
-    {
-      name: "wiki_query",
-      description:
-        "【Agent 驱动检索】向共享 LLM Wiki 提问。后台会启动只读 Wiki 查询 Agent 阅读 index.md -> 定位相关卡片与概念页 -> 顺着卡片关系链（extends/supersedes/contradicts/related）追溯历史做法、效果、证据与对应 skills 文档，综合反馈结论。",
-      inputSchema: {
-        type: "object",
-        properties: {
-          question: {
-            type: "string",
-            description: "自然语言问题或待解决的技术/验证场景描述（推荐填写）",
-          },
-          query: {
-            type: "string",
-            description: "question 的兼容别名",
-          },
-          project: { type: "string", description: "可选：当前所属项目名上下文" },
-          skill: { type: "string", description: "可选：指定关联的 skill slug" },
-          tag: { type: "string", description: "可选：按标签过滤" },
-          limit: {
-            type: "integer",
-            minimum: 1,
-            maximum: 100,
-            description: "回退检索时的最大条数，默认 20",
-          },
-        },
-        additionalProperties: false,
-      },
-      handler: async (rawArgs) => {
-        const args = QueryArgsSchema.parse(rawArgs);
-        const questionText = (args.question ?? args.query ?? "").trim();
-        const paseo = runtimeDeps?.getPaseo?.() ?? null;
-        const runner = runtimeDeps?.agentRunner;
-
-        // Primary path: Agent-driven Karpathy LLM Wiki traversal inside an isolated read-only snapshot.
-        if (paseo && runner && questionText) {
-          const agentRes = await runner.runAgentQuery(paseo, {
-            question: questionText,
-            project: args.project,
-          });
-          return agentRes;
-        }
-
-        // Fallback when running standalone outside Paseo daemon (e.g., stdio MCP without Paseo host).
-        const store = getStore();
-        const fallback = await store.query({
-          query: questionText,
-          project: args.project,
-          skill: args.skill,
-          tag: args.tag,
-          limit: args.limit,
-        });
-        return {
-          mode: "direct-fallback",
-          wikiRoot: store.rootDir,
-          ...fallback,
-        };
-      },
-    },
-    {
-      name: "wiki_ingest",
-      description:
-        "【Agent 驱动归档/修改】将本次实现或验证沉淀的经验交由 Wiki 写入 Agent 编译进共享 LLM Wiki：先校验并归档本机效果/证据文件到 raw/assets/sha256/，再由 Agent 总结为「问题 / 解决方案 / 效果 / 证据」四段式卡片、引用或自动生成 skills 文档、建立与已有卡片的关联关系（extends/supersedes/contradicts/related）并更新跨项目概念页，最后经规则格式闸门校验通过后原子提交。",
-      inputSchema: {
-        type: "object",
-        properties: {
-          project: { type: "string", description: "所属项目名称" },
-          authorRole: {
-            type: "string",
-            enum: ["worker", "verifier", "manual"],
-            default: "verifier",
-            description: "贡献角色：verifier / worker / manual",
-          },
-          experience: {
-            type: "string",
-            description:
-              "完整的原始经验总结：包含遇到的问题背景、采取的方案与步骤、复用的技巧、实测效果以及验证过程（无需手写固定模板，Wiki Agent 会编译整理并建链）",
-          },
-          titleHint: {
-            type: "string",
-            description: "可选：建议的卡片标题",
-          },
-          targetCardId: {
-            type: "string",
-            description: "可选：若明确要补充或修正某张已有卡片，填写其 cardId",
-          },
-          tags: {
-            type: "array",
-            items: { type: "string" },
-            description: "可选：建议标签列表",
-          },
-          effectFiles: {
-            type: "array",
-            minItems: 1,
-            items: {
-              type: "object",
-              properties: {
-                path: { type: "string", description: "本机真实存在的效果文件路径" },
-                description: { type: "string", description: "该效果文件的说明" },
-              },
-              required: ["path", "description"],
-            },
-            description: "【必填】效果部分引用的本机文件列表（会自动归档至 raw/assets/sha256/）",
-          },
-          evidenceFiles: {
-            type: "array",
-            minItems: 1,
-            items: {
-              type: "object",
-              properties: {
-                path: { type: "string", description: "本机真实存在的证据文件路径" },
-                description: { type: "string", description: "该证据文件的说明" },
-              },
-              required: ["path", "description"],
-            },
-            description: "【必填】证据部分引用的本机文件列表（会自动归档至 raw/assets/sha256/）",
-          },
-          externalSkillFiles: {
-            type: "array",
-            items: {
-              type: "object",
-              properties: {
-                path: {
-                  type: "string",
-                  description: "本机外部 skill 文档路径（如 SKILL.md 或自定义 markdown 文件）",
-                },
-                slug: {
-                  type: "string",
-                  description: "可选：导入后的 skill slug（留空自动根据文件名或上级目录名推断）",
-                },
-              },
-              required: ["path"],
-            },
-            description:
-              "【可选】将外部 skill 文件随本次卡片一并入库；规则闸门强制要求所有导入的外部 skill 必须被本次新增或更新的卡片引用，严禁单独悬空入库",
-          },
-        },
-        required: ["project", "experience", "effectFiles", "evidenceFiles"],
-        additionalProperties: false,
-      },
-      handler: async (rawArgs) => {
-        const args = IngestArgsSchema.parse(rawArgs);
-        const paseo = runtimeDeps?.getPaseo?.() ?? null;
-        const runner = runtimeDeps?.agentRunner;
-        if (!paseo || !runner) {
-          throw new Error(
-            "wiki_ingest 需要运行在 Paseo 插件环境中以启动 Wiki 写入 Agent。请确保在 Paseo 会话内通过内嵌 llm-wiki MCP 调用。",
-          );
-        }
-
-        const result = await runner.runAgentIngest(paseo, {
-          project: args.project,
-          authorRole: args.authorRole,
-          experience: args.experience,
-          titleHint: args.titleHint,
-          targetCardId: args.targetCardId,
-          tags: args.tags,
-          effectFiles: args.effectFiles,
-          evidenceFiles: args.evidenceFiles,
-          externalSkillFiles: args.externalSkillFiles,
-        });
-
-        if (callbacks?.onCardInserted) {
-          const primaryCardId =
-            result.commit.createdOrUpdatedCards[0] ?? args.targetCardId ?? "ingest";
-          void Promise.resolve(
-            callbacks.onCardInserted({
-              cardId: primaryCardId,
-              cardsSinceLastOrganize: result.commit.cardsSinceLastOrganize,
-              lastOrganizedAt: result.commit.lastOrganizedAt,
-            }),
-          ).catch((err) => {
-            console.error("[rsi-workflow] onCardInserted callback failed:", err);
-          });
-        }
-
-        return result;
-      },
-    },
     {
       name: "wiki_list_index",
       description:
-        "直读共享 LLM Wiki 的总目录 index.md、概念页/卡片/Skill 统计及关系图谱概览（原子一致读取）。",
+        "【查询第 1 步】读取共享 LLM Wiki 总目录 index.md（含所有概念综合页、技能文档、项目卡片摘要及卡片关系概览，毫秒级原子一致读取）。subagent 查知识时应先读此目录，再按需读相关卡片与概念页。",
       inputSchema: {
         type: "object",
         properties: {},
@@ -310,9 +135,45 @@ export function buildWikiMcpTools(
       },
     },
     {
+      name: "wiki_query",
+      description:
+        "【查询辅助过滤】按关键词、项目名、skill 名称或标签快速筛出候选卡片、概念页与 skills（毫秒级原子读取）。建议与 wiki_list_index 配合使用，命中后再调用 wiki_get_card / wiki_get_concept 顺着关系链追溯历史做法与效果。",
+      inputSchema: {
+        type: "object",
+        properties: {
+          query: { type: "string", description: "检索关键词（空格分隔多词，可留空按条件过滤）" },
+          project: { type: "string", description: "可选：按所属项目名过滤" },
+          skill: { type: "string", description: "可选：按引用的 skill slug 过滤" },
+          tag: { type: "string", description: "可选：按标签过滤" },
+          limit: {
+            type: "integer",
+            minimum: 1,
+            maximum: 100,
+            description: "返回条数上限，默认 20",
+          },
+        },
+        additionalProperties: false,
+      },
+      handler: async (rawArgs) => {
+        const args = QueryArgsSchema.parse(rawArgs);
+        const store = getStore();
+        const res = await store.query({
+          query: args.query,
+          project: args.project,
+          skill: args.skill,
+          tag: args.tag,
+          limit: args.limit,
+        });
+        return {
+          wikiRoot: store.rootDir,
+          ...res,
+        };
+      },
+    },
+    {
       name: "wiki_get_card",
       description:
-        "直读指定卡片的完整四段式原文、反向引用关系（incomingRelations）以及所引用 skills 文档正文。",
+        "【查询第 2 步】读取指定卡片的完整四段式内容（问题/解决方案/效果/证据）、正向关系（relations）、反向关系（incomingRelations）以及所引用 skills 文档全文，便于顺着 extends/supersedes/contradicts/related 关系链继续追溯。",
       inputSchema: {
         type: "object",
         properties: {
@@ -335,7 +196,7 @@ export function buildWikiMcpTools(
     },
     {
       name: "wiki_get_concept",
-      description: "直读共享 LLM Wiki 中的跨项目概念/主题综合页（concepts/<slug>.md）。",
+      description: "读取跨项目概念/主题综合页（concepts/<slug>.md），查看某类问题的演进脉络与关联卡片。",
       inputSchema: {
         type: "object",
         properties: {
@@ -354,7 +215,7 @@ export function buildWikiMcpTools(
     {
       name: "wiki_get_skill",
       description:
-        "直读共享 wiki/skills/<slug>/SKILL.md 阅读型文档（传 listAll=true 可列出所有可用 skills）。",
+        "读取共享 wiki/skills/<slug>/SKILL.md 阅读型文档（传 listAll=true 可列出所有可用 skills）。",
       inputSchema: {
         type: "object",
         properties: {
@@ -378,6 +239,140 @@ export function buildWikiMcpTools(
         return { wikiRoot: store.rootDir, ...skill };
       },
     },
+    {
+      name: "wiki_begin_ingest",
+      description:
+        "【写入第 1 步（毫秒级，不新建 Paseo workspace）】开启共享 LLM Wiki 原子写入事务：校验并暂存本机效果/证据文件（及可选外部 skill 文件）到隔离快照目录（此时主库丝毫未动），返回 txId 与 stagingDir 路径。随后由项目自己的 subagent 在 stagingDir 中阅读 SCHEMA.md / index.md、编写四段式卡片、建立卡片关系与概念页，最后调用 wiki_commit_ingest 提交。",
+      inputSchema: {
+        type: "object",
+        properties: {
+          project: { type: "string", description: "所属项目名称" },
+          authorRole: {
+            type: "string",
+            enum: ["worker", "verifier", "manual"],
+            default: "verifier",
+            description: "贡献角色：verifier / worker / manual",
+          },
+          titleHint: {
+            type: "string",
+            description: "可选：本次归档日志标题提示",
+          },
+          targetCardId: {
+            type: "string",
+            description: "可选：若明确要补充或修正某张已有卡片，填写其 cardId",
+          },
+          effectFiles: {
+            type: "array",
+            minItems: 1,
+            items: {
+              type: "object",
+              properties: {
+                path: { type: "string", description: "本机真实存在的效果文件路径" },
+                description: { type: "string", description: "该效果文件的说明" },
+              },
+              required: ["path", "description"],
+            },
+            description: "【必填】效果部分引用的本机文件列表（提交通过后才会正式归档到 raw/assets/sha256/）",
+          },
+          evidenceFiles: {
+            type: "array",
+            minItems: 1,
+            items: {
+              type: "object",
+              properties: {
+                path: { type: "string", description: "本机真实存在的证据文件路径" },
+                description: { type: "string", description: "该证据文件的说明" },
+              },
+              required: ["path", "description"],
+            },
+            description: "【必填】证据部分引用的本机文件列表（提交通过后才会正式归档到 raw/assets/sha256/）",
+          },
+          externalSkillFiles: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                path: {
+                  type: "string",
+                  description: "本机外部 skill 文档路径（如 SKILL.md 或自定义 markdown 文件）",
+                },
+                slug: {
+                  type: "string",
+                  description: "可选：导入后的 skill slug（留空自动根据文件名或上级目录名推断）",
+                },
+              },
+              required: ["path"],
+            },
+            description:
+              "【可选】将外部 skill 文件预放入隔离目录；提交闸门强制要求所有导入的外部 skill 必须被本次新增或更新的卡片引用，严禁悬空入库",
+          },
+        },
+        required: ["project", "effectFiles", "evidenceFiles"],
+        additionalProperties: false,
+      },
+      handler: async (rawArgs) => {
+        const args = BeginIngestArgsSchema.parse(rawArgs);
+        return txManager.beginIngest({
+          project: args.project,
+          authorRole: args.authorRole,
+          titleHint: args.titleHint,
+          targetCardId: args.targetCardId,
+          effectFiles: args.effectFiles,
+          evidenceFiles: args.evidenceFiles,
+          externalSkillFiles: args.externalSkillFiles,
+        });
+      },
+    },
+    {
+      name: "wiki_commit_ingest",
+      description:
+        "【写入第 2 步（毫秒级原子校验提交）】对 stagingDir 运行规则闸门校验（四段式完整、关系无断链、零悬空 skill/归档文件/概念页、本次效果/证据文件与外部 skill 全部被卡片引用）。若校验不通过会保留 stagingDir 并返回精准错误供 subagent 当场修正后重试；校验通过后一次性原子合入主库并清理临时目录。",
+      inputSchema: {
+        type: "object",
+        properties: {
+          txId: { type: "string", description: "wiki_begin_ingest 返回的事务 ID" },
+          logTitle: { type: "string", description: "可选：写入 log.md 的简短标题" },
+        },
+        required: ["txId"],
+        additionalProperties: false,
+      },
+      handler: async (rawArgs) => {
+        const args = CommitIngestArgsSchema.parse(rawArgs);
+        const result = await txManager.commitIngest(args.txId, args.logTitle);
+
+        if (callbacks?.onCardInserted) {
+          const primaryCardId = result.commit.createdOrUpdatedCards[0] ?? args.txId;
+          void Promise.resolve(
+            callbacks.onCardInserted({
+              cardId: primaryCardId,
+              cardsSinceLastOrganize: result.commit.cardsSinceLastOrganize,
+              lastOrganizedAt: result.commit.lastOrganizedAt,
+            }),
+          ).catch((err) => {
+            console.error("[rsi-workflow] onCardInserted callback failed:", err);
+          });
+        }
+
+        return result;
+      },
+    },
+    {
+      name: "wiki_abort_ingest",
+      description:
+        "取消一个尚未提交的写入事务并清理对应的隔离快照目录（主库不受任何影响）。",
+      inputSchema: {
+        type: "object",
+        properties: {
+          txId: { type: "string", description: "要取消的事务 ID" },
+        },
+        required: ["txId"],
+        additionalProperties: false,
+      },
+      handler: async (rawArgs) => {
+        const args = AbortIngestArgsSchema.parse(rawArgs);
+        return txManager.abortIngest(args.txId);
+      },
+    },
   ];
 }
 
@@ -385,7 +380,6 @@ export async function handleWikiMcpRpcMessage(
   message: JsonRpcRequest,
   getStore: () => SharedWikiStore,
   callbacks?: WikiMcpCallbacks,
-  runtimeDeps?: WikiMcpRuntimeDeps,
 ): Promise<Record<string, unknown> | null> {
   const id = message.id ?? null;
   const method = message.method;
@@ -412,7 +406,7 @@ export async function handleWikiMcpRpcMessage(
         },
         serverInfo: {
           name: "llm-wiki",
-          version: "0.0.5",
+          version: "0.0.6",
         },
       },
     };
@@ -422,7 +416,7 @@ export async function handleWikiMcpRpcMessage(
     return { jsonrpc: "2.0", id, result: {} };
   }
 
-  const tools = buildWikiMcpTools(getStore, callbacks, runtimeDeps);
+  const tools = buildWikiMcpTools(getStore, callbacks);
 
   if (method === "tools/list") {
     return {
@@ -515,7 +509,6 @@ export class WikiMcpHttpHost {
     private readonly getStore: () => SharedWikiStore,
     private readonly callbacks?: WikiMcpCallbacks,
     private readonly workflowDeps?: WorkflowMcpDeps,
-    private readonly wikiRuntimeDeps?: WikiMcpRuntimeDeps,
   ) {}
 
   get port(): number {
@@ -617,7 +610,7 @@ export class WikiMcpHttpHost {
     const dispatch = (msg: JsonRpcRequest) =>
       isWorkflowEndpoint && this.workflowDeps
         ? handleWorkflowMcpRpcMessage(msg, this.workflowDeps, workflowCtx)
-        : handleWikiMcpRpcMessage(msg, this.getStore, this.callbacks, this.wikiRuntimeDeps);
+        : handleWikiMcpRpcMessage(msg, this.getStore, this.callbacks);
 
     try {
       const body = await readJsonBody(req);

@@ -5,9 +5,47 @@ import path from "node:path";
 import type { RsiSettingsValues } from "../../shared/settings.js";
 import type { WikiOrganizeRun } from "../../shared/types.js";
 import type { ServerPaseoApi } from "../paseo-types.js";
-import { resolveWikiAgentProvider } from "./agent-runner.js";
 import { atomicWriteJson, withAtomicLock } from "./lock.js";
 import { SharedWikiStore, type StagingSnapshot } from "./store.js";
+
+async function resolveOrganizerProvider(
+  paseo: ServerPaseoApi,
+  override?: string,
+): Promise<string> {
+  const cleaned = override?.trim();
+  if (cleaned) {
+    return cleaned;
+  }
+  try {
+    const listed = await paseo.agents.list({ page: { limit: 20 } });
+    for (const entry of listed.entries) {
+      if (entry.agent.provider && entry.agent.model) {
+        return `${entry.agent.provider}/${entry.agent.model}`;
+      }
+      if (entry.agent.provider) {
+        return entry.agent.provider;
+      }
+    }
+  } catch {
+    // Fall through to available provider catalog.
+  }
+  try {
+    const available = await paseo.providers.listAvailable();
+    const first = available.providers[0];
+    if (first) {
+      const modelsRes = await paseo.providers.listModels(first.provider);
+      const modelList = modelsRes.models ?? [];
+      const defaultModel = modelList.find((m) => m.isDefault) ?? modelList[0];
+      if (defaultModel) {
+        return `${first.provider}/${defaultModel.id}`;
+      }
+      return first.provider;
+    }
+  } catch {
+    // Fall through to safe default.
+  }
+  return "claude";
+}
 
 interface PersistedOrganizeState {
   activeRun: WikiOrganizeRun | null;
@@ -164,7 +202,7 @@ export class WikiOrganizerService {
       const snapshot = await store.createStagingSnapshot(runId, "organize");
       const startedAt = new Date().toISOString();
 
-      const provider = await resolveWikiAgentProvider(
+      const provider = await resolveOrganizerProvider(
         paseo,
         providerOverride || settings.organizerProviderOverride,
       );

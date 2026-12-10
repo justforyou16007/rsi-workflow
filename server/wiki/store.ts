@@ -78,7 +78,13 @@ export interface StagingCommitOptions {
   logTitle: string;
   resetOrganizeCounter: boolean;
   /**
-   * For ingest runs: asset relative paths that were archived from the caller's
+   * Optional directory inside the staging snapshot holding newly staged raw assets
+   * (at `<stagedAssetsDir>/<archivedFileName>`). Validated before commit and promoted
+   * into live `raw/assets/sha256/` ONLY once every rule gate passes.
+   */
+  stagedAssetsDir?: string;
+  /**
+   * For ingest runs: asset relative paths that were staged from the caller's
    * effectFiles/evidenceFiles and MUST be referenced by at least one created/updated card.
    */
   requiredEffectAssetRelPaths?: string[];
@@ -829,10 +835,65 @@ export class SharedWikiStore {
   }
 
   /**
+   * Pre-validates and copies caller local effect/evidence files ONLY into the isolated
+   * staging directory (`<stagingDir>/staged-assets/`), NEVER touching live `raw/assets/sha256/`.
+   * Files are promoted into `raw/assets/sha256/` ONLY inside `commitStagingSnapshot` after
+   * every rule gate succeeds — so an abandoned/crashed ingest transaction can NEVER leave
+   * dangling files in the live wiki.
+   */
+  async stageLocalFilesIntoDir(
+    stagingDir: string,
+    effectFiles: LocalFileInput[],
+    evidenceFiles: LocalFileInput[],
+  ): Promise<{
+    stagedAssetsDir: string;
+    effectAssets: WikiAssetRef[];
+    evidenceAssets: WikiAssetRef[];
+  }> {
+    if (effectFiles.length === 0) {
+      throw new Error("效果部分至少需要提供 1 个本机真实存在的文件（effectFiles）。");
+    }
+    if (evidenceFiles.length === 0) {
+      throw new Error("证据部分至少需要提供 1 个本机真实存在的文件（evidenceFiles）。");
+    }
+    const stagedAssetsDir = path.join(stagingDir, "staged-assets");
+    await mkdir(stagedAssetsDir, { recursive: true });
+
+    const stageOneList = async (files: LocalFileInput[]): Promise<WikiAssetRef[]> => {
+      const refs: WikiAssetRef[] = [];
+      for (const file of files) {
+        const resolved = expandHomePath(file.path);
+        if (!(await pathExists(resolved))) {
+          throw new Error(`引用的本机文件不存在：${resolved}`);
+        }
+        const { sha256, sizeBytes } = await hashFileSha256(resolved);
+        const fileName = safeAssetFilename(resolved);
+        const archivedFileName = `${sha256.slice(0, 16)}-${fileName}`;
+        const archivedRelPath = path.posix.join("raw", "assets", "sha256", archivedFileName);
+        const stagedAbsPath = path.join(stagedAssetsDir, archivedFileName);
+        if (!(await pathExists(stagedAbsPath))) {
+          await copyFile(resolved, stagedAbsPath);
+        }
+        refs.push({
+          originalPath: resolved,
+          archivedRelPath,
+          sha256,
+          description: file.description.trim(),
+          fileName,
+          sizeBytes,
+        });
+      }
+      return refs;
+    };
+
+    const effectAssets = await stageOneList(effectFiles);
+    const evidenceAssets = await stageOneList(evidenceFiles);
+    return { stagedAssetsDir, effectAssets, evidenceAssets };
+  }
+
+  /**
    * Pre-validates and archives local effect/evidence files into the immutable raw layer
-   * (`raw/assets/sha256/`). Also returns `newlyCreatedAssetRelPaths` so that if the
-   * subsequent ingest agent fails or validation rejects the commit, those unreferenced
-   * newly copied files are rolled back under lock and never become dangling assets.
+   * (`raw/assets/sha256/`). Retained for internal callers.
    */
   async archiveLocalFiles(
     effectFiles: LocalFileInput[],
@@ -1265,10 +1326,15 @@ export class SharedWikiStore {
           }
 
           for (const asset of [...parsed.meta.effectAssets, ...parsed.meta.evidenceAssets]) {
-            const assetAbs = path.join(this.rootDir, asset.archivedRelPath);
-            if (!(await pathExists(assetAbs))) {
+            const liveAssetAbs = path.join(this.rootDir, asset.archivedRelPath);
+            const stagedAssetAbs = options.stagedAssetsDir
+              ? path.join(options.stagedAssetsDir, path.basename(asset.archivedRelPath))
+              : null;
+            const inLive = await pathExists(liveAssetAbs);
+            const inStaged = stagedAssetAbs ? await pathExists(stagedAssetAbs) : false;
+            if (!inLive && !inStaged) {
               throw new Error(
-                `卡片 "${fileId}" 引用了不存在的归档文件 "${asset.archivedRelPath}"。请使用系统归档提供的真实 archivedRelPath。`,
+                `卡片 "${fileId}" 引用了不存在的归档文件 "${asset.archivedRelPath}"。请使用系统提供的真实 archivedRelPath。`,
               );
             }
           }
@@ -1611,7 +1677,26 @@ export class SharedWikiStore {
         }
       }
 
-      // 9. Commit all validated file writes and deletions atomically
+      // 9. Promote staged raw assets (ONLY those actually referenced by surviving cards!) then commit all validated files atomically
+      if (options.stagedAssetsDir && (await pathExists(options.stagedAssetsDir))) {
+        for (const relPath of nextReferencedAssets) {
+          const liveAbs = path.join(this.rootDir, relPath);
+          if (await pathExists(liveAbs)) continue;
+          const stagedAbs = path.join(options.stagedAssetsDir, path.basename(relPath));
+          if (await pathExists(stagedAbs)) {
+            await mkdir(path.dirname(liveAbs), { recursive: true });
+            const tempTarget = `${liveAbs}.tmp-${process.pid}-${randomUUID()}`;
+            await copyFile(stagedAbs, tempTarget);
+            try {
+              await rename(tempTarget, liveAbs);
+            } catch (error) {
+              await rm(tempTarget, { force: true }).catch(() => {});
+              throw error;
+            }
+          }
+        }
+      }
+
       for (const skill of skillsToWrite) {
         await atomicWriteFile(path.join(this.skillsDir, skill.slug, "SKILL.md"), skill.markdown);
       }

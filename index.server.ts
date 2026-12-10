@@ -18,7 +18,6 @@ import { rsiSettings, rsiSettingsSchema, type RsiSettingsValues } from "./shared
 import { registerLifecycleHooks } from "./server/hooks/lifecycle.js";
 import { ProjectInstaller } from "./server/project/installer.js";
 import { WorkflowStore } from "./server/state/workflow-store.js";
-import { WikiAgentRunner } from "./server/wiki/agent-runner.js";
 import { WikiMcpHttpHost } from "./server/wiki/mcp-http-server.js";
 import { WikiOrganizerService } from "./server/wiki/organizer.js";
 import {
@@ -55,7 +54,6 @@ export default function contribute(server: PluginServerContext) {
 
   const workflowStore = new WorkflowStore();
   const projectInstaller = new ProjectInstaller();
-  const wikiAgentRunner = new WikiAgentRunner(getStore, getSettings);
   const organizer = new WikiOrganizerService(getStore, getSettings);
   const orchestrator = new WorkflowOrchestrator(workflowStore, projectInstaller, getSettings);
 
@@ -73,10 +71,6 @@ export default function contribute(server: PluginServerContext) {
       getPaseo: () => latestPaseoApi,
       orchestrator,
       workflowStore,
-    },
-    {
-      getPaseo: () => latestPaseoApi,
-      agentRunner: wikiAgentRunner,
     },
   );
 

@@ -1,16 +1,14 @@
-import { access, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { ServerPaseoApi } from "../server/paseo-types.js";
-import { WikiAgentRunner } from "../server/wiki/agent-runner.js";
+import { WikiIngestTxManager } from "../server/wiki/ingest-tx.js";
 import {
   renderCardMarkdown,
   renderConceptMarkdown,
   renderSkillMarkdown,
 } from "../server/wiki/schema.js";
 import { SharedWikiStore } from "../server/wiki/store.js";
-import { rsiSettingsSchema } from "../shared/settings.js";
 
 async function exists(p: string): Promise<boolean> {
   try {
@@ -21,7 +19,7 @@ async function exists(p: string): Promise<boolean> {
   }
 }
 
-describe("Zero-dangling-node invariants across ingest and organize", () => {
+describe("Zero-dangling-node invariants across subagent ingest transactions and organize", () => {
   let tmpDir: string;
   let wikiDir: string;
   let effectA: string;
@@ -81,170 +79,101 @@ describe("Zero-dangling-node invariants across ingest and organize", () => {
     ).rejects.toThrow(/悬空 skill/);
   });
 
-  it("rolls back newly archived raw assets if ingest agent fails before commit (no dangling assets left)", async () => {
+  it("keeps live wiki 100% clean (zero raw assets, zero skills) if subagent never commits or aborts", async () => {
     const store = new SharedWikiStore(wikiDir);
     await store.init();
+    const txManager = new WikiIngestTxManager(() => store);
 
-    const failingPaseo = {
-      agents: { list: async () => ({ entries: [] }) },
-      providers: { listAvailable: async () => ({ providers: [] }) },
-      workspaces: {
-        create: async (opts: { source: { path: string } }) => ({
-          id: "wks_fail",
-          directory: opts.source.path,
-          agents: {
-            create: async () => ({
-              id: "agt_fail",
-              run: async () => ({
-                status: "error",
-                error: "Simulated model crash",
-              }),
-            }),
-          },
-        }),
-        archive: async () => ({ requestId: "r", workspaceId: "wks_fail", archivedAt: null, error: null }),
-      },
-    } as unknown as ServerPaseoApi;
-
-    const runner = new WikiAgentRunner(
-      () => store,
-      async () => rsiSettingsSchema.parse({}),
-    );
-
-    await expect(
-      runner.runAgentIngest(failingPaseo, {
-        project: "proj-fail",
-        authorRole: "verifier",
-        experience: "Some experience that crashes midway",
-        effectFiles: [{ path: effectA, description: "eff A" }],
-        evidenceFiles: [{ path: evidenceA, description: "evi A" }],
-        externalSkillFiles: [{ path: externalSkillFile, slug: "ext-retry" }],
-      }),
-    ).rejects.toThrow(/Simulated model crash/);
-
-    // Verify ZERO archived raw asset files and ZERO skills remain on disk!
-    const rawFiles = await readdir(store.rawAssetsDir);
-    expect(rawFiles).toHaveLength(0);
-    expect(await exists(path.join(store.skillsDir, "ext-retry", "SKILL.md"))).toBe(false);
-  });
-
-  it("enforces externalSkillFiles MUST be referenced by a mutated card during wiki_ingest (rejects & auto-retries)", async () => {
-    const store = new SharedWikiStore(wikiDir);
-    await store.init();
-
-    let attempts = 0;
-    const mockPaseo = {
-      agents: { list: async () => ({ entries: [] }) },
-      providers: { listAvailable: async () => ({ providers: [] }) },
-      workspaces: {
-        create: async (opts: { source: { path: string } }) => {
-          const stagingDir = opts.source.path;
-          return {
-            id: "wks_ext",
-            directory: stagingDir,
-            agents: {
-              create: async () => ({
-                id: "agt_ext",
-                run: async (prompt: string) => {
-                  attempts += 1;
-                  if (attempts === 1) {
-                    // External skill file should already be staged in snapshotDir/skills/ext-retry/SKILL.md
-                    expect(
-                      await exists(path.join(stagingDir, "skills", "ext-retry", "SKILL.md")),
-                    ).toBe(true);
-
-                    // Intentionally create another skill and forget to reference `ext-retry` in the card!
-                    const effectAssets = JSON.parse(
-                      prompt.match(/已归档的本机效果文件[\s\S]*?```json\n([\s\S]*?)\n```/)![1],
-                    );
-                    const evidenceAssets = JSON.parse(
-                      prompt.match(/已归档的本机证据文件[\s\S]*?```json\n([\s\S]*?)\n```/)![1],
-                    );
-                    await mkdir(path.join(stagingDir, "skills", "other-skill"), {
-                      recursive: true,
-                    });
-                    await writeFile(
-                      path.join(stagingDir, "skills", "other-skill", "SKILL.md"),
-                      renderSkillMarkdown({
-                        slug: "other-skill",
-                        title: "Other Skill",
-                        description: "desc",
-                        content: "steps",
-                        updatedAt: new Date().toISOString(),
-                      }),
-                      "utf8",
-                    );
-                    await writeFile(
-                      path.join(stagingDir, "cards", "card-ext.md"),
-                      renderCardMarkdown({
-                        meta: {
-                          id: "card-ext",
-                          title: "Forgot external skill ref",
-                          project: "proj-ext",
-                          authorRole: "verifier",
-                          tags: [],
-                          skillRefs: ["other-skill"],
-                          effectAssets,
-                          evidenceAssets,
-                          relations: [],
-                          relatedCards: [],
-                          mergedFrom: [],
-                          summary: "prob -> eff",
-                          createdAt: new Date().toISOString(),
-                          updatedAt: new Date().toISOString(),
-                          version: 1,
-                        },
-                        problem: "Problem details",
-                        solution: "Solution details",
-                        effect: "Effect details",
-                        evidence: "Evidence details",
-                      }),
-                      "utf8",
-                    );
-                    return { status: "idle", lastMessage: "attempt 1" };
-                  }
-
-                  // Attempt 2: receives rule-gate rejection pointing out `ext-retry`, fixes card to reference both skills.
-                  expect(prompt).toContain("ext-retry");
-                  const { readFile } = await import("node:fs/promises");
-                  const oldCard = await readFile(
-                    path.join(stagingDir, "cards", "card-ext.md"),
-                    "utf8",
-                  );
-                  const fixedCard = oldCard.replace(
-                    '"skillRefs": [\n    "other-skill"\n  ]',
-                    '"skillRefs": [\n    "other-skill",\n    "ext-retry"\n  ]',
-                  );
-                  await writeFile(path.join(stagingDir, "cards", "card-ext.md"), fixedCard, "utf8");
-                  return { status: "idle", lastMessage: "attempt 2 bound ext-retry" };
-                },
-              }),
-            },
-          };
-        },
-        archive: async () => ({ requestId: "r", workspaceId: "wks_ext", archivedAt: null, error: null }),
-      },
-    } as unknown as ServerPaseoApi;
-
-    const runner = new WikiAgentRunner(
-      () => store,
-      async () => rsiSettingsSchema.parse({}),
-    );
-
-    const out = await runner.runAgentIngest(mockPaseo, {
-      project: "proj-ext",
+    const tx = await txManager.beginIngest({
+      project: "proj-fail",
       authorRole: "verifier",
-      experience: "Imported external retry skill alongside verification card.",
       effectFiles: [{ path: effectA, description: "eff A" }],
       evidenceFiles: [{ path: evidenceA, description: "evi A" }],
       externalSkillFiles: [{ path: externalSkillFile, slug: "ext-retry" }],
     });
 
-    expect(attempts).toBe(2);
-    expect(out.importedSkillSlugs).toEqual(["ext-retry"]);
+    // While in flight, live wiki must have ZERO newly archived assets and ZERO skills!
+    expect(await readdir(store.rawAssetsDir)).toHaveLength(0);
+    expect(await exists(path.join(store.skillsDir, "ext-retry", "SKILL.md"))).toBe(false);
+
+    // Abort and verify staging is removed too
+    await txManager.abortIngest(tx.txId);
+    expect(await exists(tx.stagingDir)).toBe(false);
+    expect(await readdir(store.rawAssetsDir)).toHaveLength(0);
+  });
+
+  it("enforces externalSkillFiles MUST be referenced by a mutated card during commitIngest", async () => {
+    const store = new SharedWikiStore(wikiDir);
+    await store.init();
+    const txManager = new WikiIngestTxManager(() => store);
+
+    const tx = await txManager.beginIngest({
+      project: "proj-ext",
+      authorRole: "verifier",
+      effectFiles: [{ path: effectA, description: "eff A" }],
+      evidenceFiles: [{ path: evidenceA, description: "evi A" }],
+      externalSkillFiles: [{ path: externalSkillFile, slug: "ext-retry" }],
+    });
+
+    expect(await exists(path.join(tx.stagingDir, "skills", "ext-retry", "SKILL.md"))).toBe(true);
+
+    // Subagent creates another skill and forgets to bind `ext-retry` to the card -> commit must reject!
+    await mkdir(path.join(tx.stagingDir, "skills", "other-skill"), { recursive: true });
+    await writeFile(
+      path.join(tx.stagingDir, "skills", "other-skill", "SKILL.md"),
+      renderSkillMarkdown({
+        slug: "other-skill",
+        title: "Other Skill",
+        description: "desc",
+        content: "steps",
+        updatedAt: new Date().toISOString(),
+      }),
+      "utf8",
+    );
+    await writeFile(
+      path.join(tx.stagingDir, "cards", "card-ext.md"),
+      renderCardMarkdown({
+        meta: {
+          id: "card-ext",
+          title: "Forgot external skill ref",
+          project: "proj-ext",
+          authorRole: "verifier",
+          tags: [],
+          skillRefs: ["other-skill"],
+          effectAssets: tx.effectAssets,
+          evidenceAssets: tx.evidenceAssets,
+          relations: [],
+          relatedCards: [],
+          mergedFrom: [],
+          summary: "prob -> eff",
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          version: 1,
+        },
+        problem: "Problem details",
+        solution: "Solution details",
+        effect: "Effect details",
+        evidence: "Evidence details",
+      }),
+      "utf8",
+    );
+
+    await expect(txManager.commitIngest(tx.txId)).rejects.toThrow(/ext-retry/);
+
+    // Subagent fixes card in place to reference `ext-retry` and retries commit -> succeeds!
+    const oldCard = await readFile(path.join(tx.stagingDir, "cards", "card-ext.md"), "utf8");
+    const fixedCard = oldCard.replace(
+      '"skillRefs": [\n    "other-skill"\n  ]',
+      '"skillRefs": [\n    "other-skill",\n    "ext-retry"\n  ]',
+    );
+    await writeFile(path.join(tx.stagingDir, "cards", "card-ext.md"), fixedCard, "utf8");
+
+    const out = await txManager.commitIngest(tx.txId);
+    expect(out.commit.committed).toBe(true);
     const reg = await store.getRegistrySnapshot();
     expect(reg.cards["card-ext"].skillRefs).toContain("ext-retry");
     expect(reg.skills["ext-retry"]).toBeDefined();
+    expect(await readdir(store.rawAssetsDir)).toHaveLength(2);
   });
 
   it("blocks organize commit if merging cards drops an archived asset, leaves an unreferenced skill, or leaves an empty concept page", async () => {

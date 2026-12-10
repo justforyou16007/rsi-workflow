@@ -3,11 +3,7 @@ import type { ServerPaseoApi } from "../paseo-types.js";
 import type { WikiMcpHttpHost } from "../wiki/mcp-http-server.js";
 import type { WikiOrganizerService } from "../wiki/organizer.js";
 
-const INTERNAL_WIKI_AGENT_TITLES = new Set([
-  "wiki-organizer",
-  "wiki-query-agent",
-  "wiki-ingest-agent",
-]);
+const INTERNAL_WIKI_AGENT_TITLES = new Set(["wiki-organizer"]);
 
 function isInternalWikiAgent(title: string | null | undefined): boolean {
   return INTERNAL_WIKI_AGENT_TITLES.has((title ?? "").trim().toLowerCase());

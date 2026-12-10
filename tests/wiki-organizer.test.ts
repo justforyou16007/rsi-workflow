@@ -207,10 +207,12 @@ describe("SharedWikiStore organize snapshot, concurrent insert preservation, and
       };
       const toolNames = parsed.result.tools.map((t) => t.name).sort();
       expect(toolNames).toEqual([
+        "wiki_abort_ingest",
+        "wiki_begin_ingest",
+        "wiki_commit_ingest",
         "wiki_get_card",
         "wiki_get_concept",
         "wiki_get_skill",
-        "wiki_ingest",
         "wiki_list_index",
         "wiki_query",
       ]);
