@@ -2,9 +2,12 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { ServerPaseoApi } from "../server/paseo-types.js";
 import { WikiMcpHttpHost } from "../server/wiki/mcp-http-server.js";
+import { WikiOrganizerService } from "../server/wiki/organizer.js";
 import { renderCardMarkdown } from "../server/wiki/schema.js";
 import { SharedWikiStore } from "../server/wiki/store.js";
+import { rsiSettingsSchema } from "../shared/settings.js";
 
 describe("SharedWikiStore organize snapshot, concurrent insert preservation, and MCP tool boundary", () => {
   let tmpDir: string;
@@ -220,5 +223,109 @@ describe("SharedWikiStore organize snapshot, concurrent insert preservation, and
     } finally {
       await host.stop();
     }
+  });
+
+  it("reuses ONE single Paseo project/workspace/agent rooted at wikiRoot across repeated organize runs", async () => {
+    const store = new SharedWikiStore(wikiDir);
+    await store.init();
+    const stateDir = path.join(tmpDir, "org-state");
+
+    const openCalls: string[] = [];
+    const createWorkspaceCalls: unknown[] = [];
+    const createdAgents: Array<{ workspaceId: string; title: string }> = [];
+    const sentPrompts: Array<{ agentId: string; prompt: string }> = [];
+
+    let liveWorkspace: { id: string; workspaceDirectory: string; archivingAt: null } | null = null;
+    let liveAgent: {
+      id: string;
+      workspaceId: string;
+      title: string;
+      status: "idle";
+      archivedAt: null;
+      labels: Record<string, string>;
+    } | null = null;
+
+    const mockPaseo = {
+      workspaces: {
+        list: async () => ({
+          entries: liveWorkspace ? [liveWorkspace] : [],
+        }),
+        open: async (cwd: string) => {
+          openCalls.push(cwd);
+          liveWorkspace = { id: "wks_wiki_single", workspaceDirectory: cwd, archivingAt: null };
+          return {
+            id: liveWorkspace.id,
+            setTitle: async () => ({ title: "LLM Wiki Organizer" }),
+          };
+        },
+        create: async (opts: unknown) => {
+          createWorkspaceCalls.push(opts);
+          throw new Error("Should not call workspaces.create when reusing single wiki workspace!");
+        },
+        ref: (wsId: string) => ({
+          refresh: async () => (liveWorkspace && liveWorkspace.id === wsId ? liveWorkspace : null),
+          agents: {
+            create: async (opts: { title: string; labels?: Record<string, string> }) => {
+              createdAgents.push({ workspaceId: wsId, title: opts.title });
+              liveAgent = {
+                id: "agt_wiki_org_single",
+                workspaceId: wsId,
+                title: opts.title,
+                status: "idle",
+                archivedAt: null,
+                labels: opts.labels ?? {},
+              };
+              return { id: liveAgent.id };
+            },
+          },
+        }),
+      },
+      agents: {
+        list: async () => ({
+          entries: liveAgent ? [{ agent: liveAgent }] : [],
+        }),
+        ref: (agentId: string) => ({
+          refresh: async () =>
+            liveAgent && liveAgent.id === agentId ? { agent: liveAgent, project: null } : null,
+          send: async (prompt: string) => {
+            sentPrompts.push({ agentId, prompt });
+          },
+        }),
+      },
+      providers: {
+        listAvailable: async () => ({ providers: [{ provider: "claude" }] }),
+        listModels: async () => ({ models: [{ id: "sonnet", isDefault: true }] }),
+      },
+    } as unknown as ServerPaseoApi;
+
+    const organizer = new WikiOrganizerService(
+      () => store,
+      async () => rsiSettingsSchema.parse({}),
+      stateDir,
+    );
+
+    // Trigger Organize #1: opens ONE workspace at wikiRoot and creates ONE wiki-organizer agent
+    const run1 = await organizer.triggerOrganize(mockPaseo, "manual");
+    expect(run1.workspaceId).toBe("wks_wiki_single");
+    expect(run1.agentId).toBe("agt_wiki_org_single");
+    expect(openCalls).toEqual([store.rootDir]);
+    expect(createWorkspaceCalls).toHaveLength(0);
+    expect(createdAgents).toHaveLength(1);
+    expect(sentPrompts).toHaveLength(0);
+
+    // Finish Run #1
+    const finished1 = await organizer.handleOrganizerTurnEnded(run1.agentId!, "completed");
+    expect(finished1?.status).toBe("committed");
+
+    // Trigger Organize #2: MUST reuse the EXACT SAME workspace & agent by sending a new prompt!
+    const run2 = await organizer.triggerOrganize(mockPaseo, "manual");
+    expect(run2.workspaceId).toBe("wks_wiki_single");
+    expect(run2.agentId).toBe("agt_wiki_org_single");
+    expect(openCalls).toHaveLength(1); // Not opened again
+    expect(createWorkspaceCalls).toHaveLength(0); // Never created a second workspace/project
+    expect(createdAgents).toHaveLength(1); // Reused the exact same agent session
+    expect(sentPrompts).toHaveLength(1);
+    expect(sentPrompts[0].agentId).toBe("agt_wiki_org_single");
+    expect(sentPrompts[0].prompt).toContain(run2.stagingDir);
   });
 });

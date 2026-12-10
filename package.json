@@ -1,6 +1,6 @@
 {
   "name": "rsi-workflow",
-  "version": "0.0.6",
+  "version": "0.0.7",
   "private": true,
   "type": "module",
   "description": "Paseo plugin for RSI Workflow (Main <-> Worker <-> Verifier) with a shared atomic LLM Wiki MCP server",
