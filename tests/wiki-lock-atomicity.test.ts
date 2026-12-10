@@ -27,11 +27,31 @@ describe("SharedWikiStore multi-project atomic concurrency", () => {
     const storeA = new SharedWikiStore(wikiDir);
     const storeB = new SharedWikiStore(wikiDir);
 
-    await storeA.createOrUpdateSkill({
-      slug: "shared-debug-skill",
-      title: "Shared Debugging Guide",
-      description: "Reusable debugging checklist across projects",
-      content: "Reproduce minimally, isolate state, capture deterministic logs.",
+    // Seed the shared skill together with an initial card (no standalone dangling skill creation allowed).
+    await storeA.insertCard({
+      id: "card-seed",
+      title: "Seed debugging card",
+      project: "project-seed",
+      authorRole: "verifier",
+      tags: ["seed"],
+      problem: "Initial seed problem",
+      solution: "Apply shared debugging guide",
+      skillRefs: ["shared-debug-skill"],
+      newSkills: [
+        {
+          slug: "shared-debug-skill",
+          title: "Shared Debugging Guide",
+          description: "Reusable debugging checklist across projects",
+          content: "Reproduce minimally, isolate state, capture deterministic logs.",
+        },
+      ],
+      effect: "Reproducible diagnosis",
+      effectFiles: [{ path: sharedEffectFile, description: "seed effect" }],
+      evidence: "Seed verification passed",
+      evidenceFiles: [{ path: sharedEvidenceFile, description: "seed evidence" }],
+      relations: [],
+      relatedCards: [],
+      mergedFrom: [],
     });
 
     const tasks: Array<Promise<unknown>> = [];
@@ -64,18 +84,18 @@ describe("SharedWikiStore multi-project atomic concurrency", () => {
     await Promise.all(tasks);
 
     const snapshot = await storeA.getRegistrySnapshot();
-    expect(Object.keys(snapshot.cards)).toHaveLength(20);
-    expect(snapshot.cardsSinceLastOrganize).toBe(20);
+    expect(Object.keys(snapshot.cards)).toHaveLength(21);
+    expect(snapshot.cardsSinceLastOrganize).toBe(21);
     // Shared effect and evidence files must be deduplicated by sha256 into exactly 2 unique asset hashes.
     expect(Object.keys(snapshot.assetHashToCards)).toHaveLength(2);
     for (const cardIds of Object.values(snapshot.assetHashToCards)) {
-      expect(cardIds).toHaveLength(20);
+      expect(cardIds).toHaveLength(21);
     }
 
     const logContent = await readFile(storeA.logPath, "utf8");
     const insertLines = logContent
       .split("\n")
       .filter((line) => line.includes("] ingest | "));
-    expect(insertLines).toHaveLength(20);
+    expect(insertLines).toHaveLength(21);
   });
 });

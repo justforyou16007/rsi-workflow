@@ -68,6 +68,15 @@ const IngestArgsSchema = z.object({
       }),
     )
     .min(1, "证据部分必须至少提供 1 个本机真实存在的文件"),
+  externalSkillFiles: z
+    .array(
+      z.object({
+        path: z.string().min(1),
+        slug: z.string().optional(),
+      }),
+    )
+    .optional()
+    .default([]),
 });
 
 const GetCardArgsSchema = z.object({
@@ -213,6 +222,25 @@ export function buildWikiMcpTools(
             },
             description: "【必填】证据部分引用的本机文件列表（会自动归档至 raw/assets/sha256/）",
           },
+          externalSkillFiles: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                path: {
+                  type: "string",
+                  description: "本机外部 skill 文档路径（如 SKILL.md 或自定义 markdown 文件）",
+                },
+                slug: {
+                  type: "string",
+                  description: "可选：导入后的 skill slug（留空自动根据文件名或上级目录名推断）",
+                },
+              },
+              required: ["path"],
+            },
+            description:
+              "【可选】将外部 skill 文件随本次卡片一并入库；规则闸门强制要求所有导入的外部 skill 必须被本次新增或更新的卡片引用，严禁单独悬空入库",
+          },
         },
         required: ["project", "experience", "effectFiles", "evidenceFiles"],
         additionalProperties: false,
@@ -236,6 +264,7 @@ export function buildWikiMcpTools(
           tags: args.tags,
           effectFiles: args.effectFiles,
           evidenceFiles: args.evidenceFiles,
+          externalSkillFiles: args.externalSkillFiles,
         });
 
         if (callbacks?.onCardInserted) {
@@ -383,7 +412,7 @@ export async function handleWikiMcpRpcMessage(
         },
         serverInfo: {
           name: "llm-wiki",
-          version: "0.0.4",
+          version: "0.0.5",
         },
       },
     };

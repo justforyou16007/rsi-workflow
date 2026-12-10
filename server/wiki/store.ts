@@ -55,6 +55,9 @@ export interface WikiLintHints {
   asymmetricRelations: Array<{ fromId: string; toId: string; type: WikiRelationType }>;
   unresolvedContradictions: Array<{ fromId: string; toId: string; note?: string }>;
   suggestedConceptsBySkill: Array<{ skillSlug: string; cardIds: string[] }>;
+  danglingSkills: string[];
+  danglingAssets: string[];
+  emptyConcepts: string[];
 }
 
 export interface StagingSnapshot {
@@ -65,6 +68,7 @@ export interface StagingSnapshot {
   snapshotCardVersions: Record<string, number>;
   snapshotConceptUpdatedAt: Record<string, string>;
   snapshotSkillUpdatedAt: Record<string, string>;
+  snapshotAssetRelPaths: string[];
   mergeCandidates: MergeCandidateGroup[];
   lintHints: WikiLintHints;
 }
@@ -79,6 +83,11 @@ export interface StagingCommitOptions {
    */
   requiredEffectAssetRelPaths?: string[];
   requiredEvidenceAssetRelPaths?: string[];
+  /**
+   * For ingest runs importing external skill files: slugs that MUST be referenced by
+   * at least one created/updated card so external skills can never become dangling nodes.
+   */
+  requiredSkillSlugs?: string[];
   /** For ingest runs: at least one card must be created or updated. */
   requireCardMutation?: boolean;
 }
@@ -91,6 +100,7 @@ export interface StagingCommitResult {
   updatedConcepts: string[];
   removedConcepts: string[];
   updatedSkills: string[];
+  removedSkills: string[];
   preservedConcurrentCards: string[];
   conflicts: Array<{ cardId: string; reason: string }>;
   cardsSinceLastOrganize: number;
@@ -242,13 +252,23 @@ export function computeMergeCandidates(registry: WikiRegistry): MergeCandidateGr
   return groups;
 }
 
-export function computeLintHints(registry: WikiRegistry): WikiLintHints {
+export function computeLintHints(
+  registry: WikiRegistry,
+  diskAssetRelPaths: readonly string[] = [],
+  diskSkillSlugs: readonly string[] = [],
+): WikiLintHints {
   const cards = Object.values(registry.cards);
   const orphanCardIds: string[] = [];
   const asymmetricRelations: WikiLintHints["asymmetricRelations"] = [];
   const unresolvedContradictions: WikiLintHints["unresolvedContradictions"] = [];
+  const referencedAssetRelPaths = new Set<string>();
+  const referencedSkillSlugs = new Set<string>();
 
   for (const card of cards) {
+    for (const s of card.skillRefs) referencedSkillSlugs.add(s);
+    for (const a of card.effectAssets) referencedAssetRelPaths.add(a.archivedRelPath);
+    for (const a of card.evidenceAssets) referencedAssetRelPaths.add(a.archivedRelPath);
+
     const incoming = registry.incomingRelations[card.id] ?? [];
     if (card.relations.length === 0 && incoming.length === 0 && cards.length > 1) {
       orphanCardIds.push(card.id);
@@ -276,7 +296,11 @@ export function computeLintHints(registry: WikiRegistry): WikiLintHints {
   }
 
   const coveredSkills = new Set<string>();
+  const emptyConcepts: string[] = [];
   for (const concept of Object.values(registry.concepts)) {
+    if (concept.cardIds.length === 0) {
+      emptyConcepts.push(concept.slug);
+    }
     for (const s of concept.skillRefs) coveredSkills.add(s);
   }
   const suggestedConceptsBySkill: WikiLintHints["suggestedConceptsBySkill"] = [];
@@ -286,11 +310,26 @@ export function computeLintHints(registry: WikiRegistry): WikiLintHints {
     }
   }
 
+  const allKnownSkills = new Set<string>([
+    ...Object.keys(registry.skills),
+    ...diskSkillSlugs,
+  ]);
+  const danglingSkills = [...allKnownSkills]
+    .filter((slug) => !referencedSkillSlugs.has(slug))
+    .sort();
+
+  const danglingAssets = [...new Set(diskAssetRelPaths)]
+    .filter((relPath) => !referencedAssetRelPaths.has(relPath))
+    .sort();
+
   return {
     orphanCardIds: orphanCardIds.sort(),
     asymmetricRelations,
     unresolvedContradictions,
     suggestedConceptsBySkill,
+    danglingSkills,
+    danglingAssets,
+    emptyConcepts: emptyConcepts.sort(),
   };
 }
 
@@ -508,6 +547,35 @@ export class SharedWikiStore {
     });
   }
 
+  private async scanDiskAssetRelPathsUnlocked(): Promise<string[]> {
+    const results: string[] = [];
+    const scanDir = async (absDir: string, relPrefix: string) => {
+      if (!(await pathExists(absDir))) return;
+      const entries = await readdir(absDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isFile()) continue;
+        if (entry.name.includes(".tmp-")) continue;
+        results.push(path.posix.join(relPrefix, entry.name));
+      }
+    };
+    await scanDir(this.rawAssetsDir, "raw/assets/sha256");
+    await scanDir(this.legacyAssetsDir, "assets/sha256");
+    return results.sort();
+  }
+
+  private async scanDiskSkillSlugsUnlocked(): Promise<string[]> {
+    const results: string[] = [];
+    if (!(await pathExists(this.skillsDir))) return results;
+    const entries = await readdir(this.skillsDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      if (await pathExists(path.join(this.skillsDir, entry.name, "SKILL.md"))) {
+        results.push(entry.name);
+      }
+    }
+    return results.sort();
+  }
+
   async listIndex(): Promise<{
     registry: WikiRegistry;
     indexMarkdown: string;
@@ -516,6 +584,10 @@ export class SharedWikiStore {
   }> {
     return withAtomicLock(this.rootDir, async () => {
       const registry = await this.ensureStructureUnlocked();
+      const [diskAssets, diskSkills] = await Promise.all([
+        this.scanDiskAssetRelPathsUnlocked(),
+        this.scanDiskSkillSlugsUnlocked(),
+      ]);
       const indexMarkdown = (await pathExists(this.indexPath))
         ? await readFile(this.indexPath, "utf8")
         : renderIndexMarkdown(registry);
@@ -523,7 +595,7 @@ export class SharedWikiStore {
         registry,
         indexMarkdown,
         mergeCandidates: computeMergeCandidates(registry),
-        lintHints: computeLintHints(registry),
+        lintHints: computeLintHints(registry, diskAssets, diskSkills),
       };
     });
   }
@@ -714,42 +786,6 @@ export class SharedWikiStore {
     });
   }
 
-  async createOrUpdateSkill(input: NewSkillInput): Promise<WikiSkillMeta> {
-    const slug = normalizeSlug(input.slug);
-    if (!input.title.trim() || !input.description.trim() || !input.content.trim()) {
-      throw new Error("Skill title, description, and content must all be non-empty.");
-    }
-    return withAtomicLock(this.rootDir, async () => {
-      const registry = await this.ensureStructureUnlocked();
-      const now = new Date().toISOString();
-      const relPath = `skills/${slug}/SKILL.md`;
-      const absPath = path.join(this.rootDir, relPath);
-      const md = renderSkillMarkdown({
-        slug,
-        title: input.title.trim(),
-        description: input.description.trim(),
-        content: input.content.trim(),
-        updatedAt: now,
-      });
-      await atomicWriteFile(absPath, md);
-      const meta: WikiSkillMeta = {
-        slug,
-        title: input.title.trim(),
-        description: input.description.trim(),
-        relPath,
-        updatedAt: now,
-      };
-      registry.skills[slug] = meta;
-      registry.version += 1;
-      registry.updatedAt = now;
-      rebuildReverseMaps(registry);
-      await atomicWriteJson(this.registryPath, registry);
-      await atomicWriteFile(this.indexPath, renderIndexMarkdown(registry));
-      await this.appendLogUnlocked("skill", `Upsert skill ${slug}`, `Title: ${meta.title}`);
-      return meta;
-    });
-  }
-
   private async archiveFilesUnlocked(
     files: LocalFileInput[],
     createdAssetsForRollback: string[],
@@ -794,12 +830,18 @@ export class SharedWikiStore {
 
   /**
    * Pre-validates and archives local effect/evidence files into the immutable raw layer
-   * (`raw/assets/sha256/`), returning canonical WikiAssetRef records to hand to the Ingest Agent.
+   * (`raw/assets/sha256/`). Also returns `newlyCreatedAssetRelPaths` so that if the
+   * subsequent ingest agent fails or validation rejects the commit, those unreferenced
+   * newly copied files are rolled back under lock and never become dangling assets.
    */
   async archiveLocalFiles(
     effectFiles: LocalFileInput[],
     evidenceFiles: LocalFileInput[],
-  ): Promise<{ effectAssets: WikiAssetRef[]; evidenceAssets: WikiAssetRef[] }> {
+  ): Promise<{
+    effectAssets: WikiAssetRef[];
+    evidenceAssets: WikiAssetRef[];
+    newlyCreatedAssetRelPaths: string[];
+  }> {
     if (effectFiles.length === 0) {
       throw new Error("效果部分至少需要提供 1 个本机真实存在的文件（effectFiles）。");
     }
@@ -818,13 +860,16 @@ export class SharedWikiStore {
           throw new Error(`引用的本机路径不是普通文件：${resolved}`);
         }
       }
-      const rollback: string[] = [];
+      const createdAbsPaths: string[] = [];
       try {
-        const effectAssets = await this.archiveFilesUnlocked(effectFiles, rollback);
-        const evidenceAssets = await this.archiveFilesUnlocked(evidenceFiles, rollback);
-        return { effectAssets, evidenceAssets };
+        const effectAssets = await this.archiveFilesUnlocked(effectFiles, createdAbsPaths);
+        const evidenceAssets = await this.archiveFilesUnlocked(evidenceFiles, createdAbsPaths);
+        const newlyCreatedAssetRelPaths = createdAbsPaths.map((abs) =>
+          path.relative(this.rootDir, abs).split(path.sep).join("/"),
+        );
+        return { effectAssets, evidenceAssets, newlyCreatedAssetRelPaths };
       } catch (error) {
-        for (const p of rollback) {
+        for (const p of createdAbsPaths) {
           await rm(p, { force: true }).catch(() => {});
         }
         throw error;
@@ -833,7 +878,30 @@ export class SharedWikiStore {
   }
 
   /**
+   * Safely cleans up newly archived asset files when an ingest run fails before commit,
+   * only removing files that are NOT referenced by any live card in the registry.
+   */
+  async rollbackUnreferencedAssets(assetRelPaths: readonly string[]): Promise<void> {
+    if (assetRelPaths.length === 0) return;
+    await withAtomicLock(this.rootDir, async () => {
+      const registry = await this.ensureStructureUnlocked();
+      const liveReferenced = new Set<string>();
+      for (const card of Object.values(registry.cards)) {
+        for (const a of card.effectAssets) liveReferenced.add(a.archivedRelPath);
+        for (const a of card.evidenceAssets) liveReferenced.add(a.archivedRelPath);
+      }
+      for (const rel of assetRelPaths) {
+        if (liveReferenced.has(rel)) continue;
+        const abs = path.join(this.rootDir, rel);
+        await rm(abs, { force: true }).catch(() => {});
+      }
+    });
+  }
+
+  /**
    * Direct programmatic card insert (used by unit tests and deterministic fallback).
+   * Enforces the no-dangling-node invariant: every skill in `newSkills` must be referenced
+   * by this card's `skillRefs`.
    */
   async insertCard(rawInput: InsertCardInput): Promise<{
     card: WikiCardMeta;
@@ -843,9 +911,15 @@ export class SharedWikiStore {
   }> {
     const input = InsertCardInputSchema.parse(rawInput);
     const normalizedSkillRefs = [...new Set(input.skillRefs.map(normalizeSlug))];
+    const skillRefSet = new Set(normalizedSkillRefs);
     const newSkillMap = new Map<string, NewSkillInput>();
     for (const s of input.newSkills) {
       const slug = normalizeSlug(s.slug);
+      if (!skillRefSet.has(slug)) {
+        throw new Error(
+          `新生成的 skill "${slug}" 未被卡片的 skillRefs 引用，禁止产生无卡片引用的悬空 skill。`,
+        );
+      }
       newSkillMap.set(slug, { ...s, slug });
     }
 
@@ -1056,8 +1130,18 @@ export class SharedWikiStore {
         }
       }
 
+      const [diskAssets, diskSkills] = await Promise.all([
+        this.scanDiskAssetRelPathsUnlocked(),
+        this.scanDiskSkillSlugsUnlocked(),
+      ]);
+      const snapshotAssetRelPaths = new Set<string>();
+      for (const card of Object.values(registry.cards)) {
+        for (const a of card.effectAssets) snapshotAssetRelPaths.add(a.archivedRelPath);
+        for (const a of card.evidenceAssets) snapshotAssetRelPaths.add(a.archivedRelPath);
+      }
+
       const mergeCandidates = computeMergeCandidates(registry);
-      const lintHints = computeLintHints(registry);
+      const lintHints = computeLintHints(registry, diskAssets, diskSkills);
 
       await atomicWriteFile(path.join(stagingDir, "SCHEMA.md"), renderWikiSchemaMd());
       await atomicWriteFile(path.join(stagingDir, "index.md"), renderIndexMarkdown(registry));
@@ -1085,6 +1169,7 @@ export class SharedWikiStore {
         snapshotCardVersions,
         snapshotConceptUpdatedAt,
         snapshotSkillUpdatedAt,
+        snapshotAssetRelPaths: [...snapshotAssetRelPaths].sort(),
         mergeCandidates,
         lintHints,
       };
@@ -1360,10 +1445,87 @@ export class SharedWikiStore {
         }
       }
 
-      // 7. Reconcile skills (preserve concurrently added live skills)
-      const nextSkills: Record<string, WikiSkillMeta> = { ...liveRegistry.skills };
+      // 6b. Rule check for ingest importing external skills: every requiredSkillSlug must be referenced by at least one mutated card
+      if (options.requiredSkillSlugs && options.requiredSkillSlugs.length > 0) {
+        const mutatedSkillSlugs = new Set<string>();
+        for (const cardId of createdOrUpdatedCards) {
+          const meta = nextCards[cardId];
+          if (!meta) continue;
+          for (const slug of meta.skillRefs) mutatedSkillSlugs.add(slug);
+        }
+        for (const reqSlug of options.requiredSkillSlugs) {
+          if (!mutatedSkillSlugs.has(reqSlug)) {
+            throw new Error(
+              `外部导入的 skill "${reqSlug}" 未被本次新增或更新的任何卡片引用。所有入库 skill 必须通过卡片的 skillRefs 暴露，禁止悬空入库。`,
+            );
+          }
+        }
+      }
+
+      // 6c. No-dangling-asset invariant: every asset that was referenced before this run (in snapshot or live cards)
+      // must remain referenced by at least one surviving card in `nextCards`.
+      const nextReferencedAssets = new Set<string>();
+      const nextReferencedSkills = new Set<string>();
+      for (const card of Object.values(nextCards)) {
+        for (const slug of card.skillRefs) nextReferencedSkills.add(slug);
+        for (const a of card.effectAssets) nextReferencedAssets.add(a.archivedRelPath);
+        for (const a of card.evidenceAssets) nextReferencedAssets.add(a.archivedRelPath);
+      }
+
+      const previouslyReferencedAssets = new Set<string>(snapshot.snapshotAssetRelPaths);
+      for (const liveCard of Object.values(liveRegistry.cards)) {
+        for (const a of liveCard.effectAssets) previouslyReferencedAssets.add(a.archivedRelPath);
+        for (const a of liveCard.evidenceAssets) previouslyReferencedAssets.add(a.archivedRelPath);
+      }
+
+      const orphanedAssets: string[] = [];
+      for (const relPath of previouslyReferencedAssets) {
+        if (!nextReferencedAssets.has(relPath)) {
+          orphanedAssets.push(relPath);
+        }
+      }
+      if (orphanedAssets.length > 0) {
+        throw new Error(
+          `本次改动导致以下归档效果/证据文件失去所有卡片引用（变成悬空文件）：${orphanedAssets.join(", ")}。合并或更新卡片时必须保留这些文件引用，不允许产生无卡片引用的悬空文件。`,
+        );
+      }
+
+      // 7. Reconcile skills with strict no-dangling-skill invariant (supports skill merge/removal during organize)
+      const nextSkills: Record<string, WikiSkillMeta> = {};
       const skillsToWrite: Array<{ slug: string; markdown: string }> = [];
-      for (const [slug, stagedSkill] of stagedSkills.entries()) {
+      const skillsToDelete: string[] = [];
+      const removedSkills: string[] = [];
+
+      // Preserve skills added concurrently in live registry after baseVersion
+      for (const [liveSlug, liveSkill] of Object.entries(liveRegistry.skills)) {
+        if (!(liveSlug in snapshot.snapshotSkillUpdatedAt)) {
+          nextSkills[liveSlug] = liveSkill;
+        }
+      }
+
+      const allSkillSlugs = new Set<string>([
+        ...Object.keys(snapshot.snapshotSkillUpdatedAt),
+        ...stagedSkills.keys(),
+      ]);
+
+      for (const slug of allSkillSlugs) {
+        const stagedSkill = stagedSkills.get(slug);
+        const liveSkill = liveRegistry.skills[slug];
+
+        if (!stagedSkill) {
+          // Agent removed this skill (e.g., merged into a canonical skill).
+          if (nextReferencedSkills.has(slug)) {
+            throw new Error(
+              `Skill "${slug}" 仍被存活卡片引用，不能直接删除。请先将引用卡片的 skillRefs 更新为目标 skill。`,
+            );
+          }
+          if (liveSkill) {
+            skillsToDelete.push(slug);
+            removedSkills.push(slug);
+          }
+          continue;
+        }
+
         const liveSkillPath = path.join(this.skillsDir, slug, "SKILL.md");
         const liveContent = (await pathExists(liveSkillPath))
           ? await readFile(liveSkillPath, "utf8")
@@ -1372,10 +1534,26 @@ export class SharedWikiStore {
           nextSkills[slug] = { ...stagedSkill.meta, updatedAt: now };
           skillsToWrite.push({ slug, markdown: stagedSkill.markdown });
           updatedSkills.push(slug);
+        } else if (liveSkill) {
+          nextSkills[slug] = liveSkill;
+        } else {
+          nextSkills[slug] = { ...stagedSkill.meta, updatedAt: now };
+          skillsToWrite.push({ slug, markdown: stagedSkill.markdown });
+          updatedSkills.push(slug);
         }
       }
 
-      // 8. Reconcile concepts (preserve concurrently added live concepts; filter concept cardIds to valid cards)
+      // Hard no-dangling-skill check: every surviving skill in nextSkills MUST be referenced by >= 1 surviving card!
+      const danglingSkills = Object.keys(nextSkills)
+        .filter((slug) => !nextReferencedSkills.has(slug))
+        .sort();
+      if (danglingSkills.length > 0) {
+        throw new Error(
+          `发现未被任何存活卡片引用的悬空 skill：${danglingSkills.join(", ")}。LLM Wiki 以卡片为唯一入口，不允许存在无卡片引用的 skill——请将它们关联到对应卡片的 skillRefs，或在合并替代后删除不再使用的旧 skills/<slug>/ 目录。`,
+        );
+      }
+
+      // 8. Reconcile concepts (preserve concurrently added live concepts; enforce >=1 cardIds per concept)
       const nextConcepts: Record<string, WikiConceptMeta> = {};
       const conceptsToWrite: Array<{ slug: string; markdown: string }> = [];
       const conceptsToDelete: string[] = [];
@@ -1401,7 +1579,11 @@ export class SharedWikiStore {
           }
           continue;
         }
-        // Validate concept skillRefs exist
+        if (stagedConcept.meta.cardIds.length === 0) {
+          throw new Error(
+            `概念页 "concepts/${slug}.md" 未关联任何卡片（cardIds 为空）。不允许存在无卡片关联的悬空概念页。`,
+          );
+        }
         for (const sk of stagedConcept.meta.skillRefs) {
           if (!nextSkills[sk]) {
             throw new Error(
@@ -1409,7 +1591,6 @@ export class SharedWikiStore {
             );
           }
         }
-        // Validate concept cardIds exist
         for (const cid of stagedConcept.meta.cardIds) {
           if (!nextCards[cid]) {
             throw new Error(
@@ -1430,9 +1611,12 @@ export class SharedWikiStore {
         }
       }
 
-      // 9. Commit all validated file writes atomically
+      // 9. Commit all validated file writes and deletions atomically
       for (const skill of skillsToWrite) {
         await atomicWriteFile(path.join(this.skillsDir, skill.slug, "SKILL.md"), skill.markdown);
+      }
+      for (const slug of skillsToDelete) {
+        await rm(path.join(this.skillsDir, slug), { recursive: true, force: true });
       }
       for (const card of cardsToWrite) {
         await atomicWriteFile(path.join(this.cardsDir, `${card.id}.md`), card.markdown);
@@ -1466,7 +1650,7 @@ export class SharedWikiStore {
       await atomicWriteJson(this.registryPath, liveRegistry);
       await atomicWriteFile(this.indexPath, renderIndexMarkdown(liveRegistry));
 
-      const summary = `${options.logAction.toUpperCase()} ${snapshot.runId} committed (v${liveRegistry.version}): cardsUpdated=${createdOrUpdatedCards.length}, cardsRemoved=${removedCards.length}, conceptsUpdated=${updatedConcepts.length}, skillsUpdated=${updatedSkills.length}, preservedConcurrent=${preservedConcurrentCards.length}, conflicts=${conflicts.length}`;
+      const summary = `${options.logAction.toUpperCase()} ${snapshot.runId} committed (v${liveRegistry.version}): cardsUpdated=${createdOrUpdatedCards.length}, cardsRemoved=${removedCards.length}, conceptsUpdated=${updatedConcepts.length}, skillsUpdated=${updatedSkills.length}, skillsRemoved=${removedSkills.length}, preservedConcurrent=${preservedConcurrentCards.length}, conflicts=${conflicts.length}`;
       await this.appendLogUnlocked(options.logAction, options.logTitle, summary);
 
       return {
@@ -1477,6 +1661,7 @@ export class SharedWikiStore {
         updatedConcepts,
         removedConcepts,
         updatedSkills,
+        removedSkills,
         preservedConcurrentCards,
         conflicts,
         cardsSinceLastOrganize: liveRegistry.cardsSinceLastOrganize,
