@@ -328,4 +328,160 @@ describe("SharedWikiStore organize snapshot, concurrent insert preservation, and
     expect(sentPrompts[0].agentId).toBe("agt_wiki_org_single");
     expect(sentPrompts[0].prompt).toContain(run2.stagingDir);
   });
+
+  it("skips periodic organize when no changes occurred and counts interval relative to last organize trigger", async () => {
+    const store = new SharedWikiStore(wikiDir);
+    await store.init();
+    const stateDir = path.join(tmpDir, "org-periodic-state");
+
+    let triggerCount = 0;
+    const mockPaseo = {
+      workspaces: {
+        list: async () => ({ entries: [] }),
+        open: async (cwd: string) => ({
+          id: "wks_periodic",
+          workspaceDirectory: cwd,
+          setTitle: async () => ({ title: "LLM Wiki Organizer" }),
+        }),
+        ref: (wsId: string) => ({
+          refresh: async () => ({ id: wsId, workspaceDirectory: store.rootDir, archivingAt: null }),
+          agents: {
+            create: async () => {
+              triggerCount += 1;
+              return { id: "agt_periodic" };
+            },
+          },
+        }),
+      },
+      agents: {
+        list: async () => ({ entries: [] }),
+        ref: () => ({
+          refresh: async () => ({
+            agent: {
+              id: "agt_periodic",
+              workspaceId: "wks_periodic",
+              status: "idle",
+              archivedAt: null,
+            },
+            project: null,
+          }),
+          send: async () => {
+            triggerCount += 1;
+          },
+        }),
+      },
+      providers: {
+        listAvailable: async () => ({ providers: [{ provider: "claude" }] }),
+        listModels: async () => ({ models: [{ id: "sonnet", isDefault: true }] }),
+      },
+    } as unknown as ServerPaseoApi;
+
+    // Very short interval (1 hour) for testing relative timing.
+    const organizer = new WikiOrganizerService(
+      () => store,
+      async () =>
+        rsiSettingsSchema.parse({
+          autoOrganizeEnabled: true,
+          autoOrganizeCardThreshold: 10,
+          autoOrganizeIntervalHours: 1,
+        }),
+      stateDir,
+    );
+
+    // 1. No changes in wiki -> periodic check MUST NOT trigger organize!
+    const resEmpty = await organizer.runPeriodicCheckOnce(mockPaseo);
+    expect(resEmpty).toBeNull();
+    expect(triggerCount).toBe(0);
+
+    // 2. Insert 1 card (below count threshold 10)
+    await store.insertCard({
+      id: "card-p1",
+      title: "Periodic test card 1",
+      project: "proj-p",
+      authorRole: "verifier",
+      tags: [],
+      problem: "Problem 1",
+      solution: "Solution 1",
+      skillRefs: ["skill-p"],
+      newSkills: [{ slug: "skill-p", title: "Skill P", description: "desc", content: "body" }],
+      effect: "Effect 1",
+      effectFiles: [{ path: effectFile, description: "eff" }],
+      evidence: "Evidence 1",
+      evidenceFiles: [{ path: evidenceFile, description: "evi" }],
+      relations: [],
+      relatedCards: [],
+      mergedFrom: [],
+    });
+
+    // 3. Trigger a manual organize now -> anchors `lastTriggeredAt = now` and finishes cleanly.
+    const manualRun = await organizer.triggerOrganize(mockPaseo, "manual");
+    expect(triggerCount).toBe(1);
+    await organizer.handleOrganizerTurnEnded(manualRun.agentId!, "completed");
+
+    // 4. Even if we backdate `lastTriggeredAt` by 2 hours, there are 0 changes since manual organize -> MUST NOT trigger!
+    const stateFile = path.join(stateDir, "organize-state.json");
+    const persisted = JSON.parse(await readFile(stateFile, "utf8")) as Record<string, unknown>;
+    persisted.lastTriggeredAt = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+    await writeFile(stateFile, JSON.stringify(persisted, null, 2), "utf8");
+    const organizerFresh1 = new WikiOrganizerService(
+      () => store,
+      async () =>
+        rsiSettingsSchema.parse({
+          autoOrganizeEnabled: true,
+          autoOrganizeCardThreshold: 10,
+          autoOrganizeIntervalHours: 1,
+        }),
+      stateDir,
+    );
+    expect(await organizerFresh1.runPeriodicCheckOnce(mockPaseo)).toBeNull();
+    expect(triggerCount).toBe(1);
+
+    // 5. Add a new card now. Because `lastTriggeredAt` was 2 hours ago (>= 1h) AND there is a real change,
+    //    periodic check triggers!
+    await store.insertCard({
+      id: "card-p2",
+      title: "Periodic test card 2",
+      project: "proj-p",
+      authorRole: "verifier",
+      tags: [],
+      problem: "Problem 2",
+      solution: "Solution 2",
+      skillRefs: ["skill-p"],
+      newSkills: [],
+      effect: "Effect 2",
+      effectFiles: [{ path: effectFile, description: "eff" }],
+      evidence: "Evidence 2",
+      evidenceFiles: [{ path: evidenceFile, description: "evi" }],
+      relations: [],
+      relatedCards: [],
+      mergedFrom: [],
+    });
+
+    const autoRun = await organizerFresh1.runPeriodicCheckOnce(mockPaseo);
+    expect(autoRun?.trigger).toBe("auto-interval");
+    expect(triggerCount).toBe(2);
+    await organizerFresh1.handleOrganizerTurnEnded(autoRun!.agentId!, "completed");
+
+    // 6. Immediately add another card: elapsed since last trigger is ~0s (< 1h), so periodic check MUST NOT fire yet!
+    await store.insertCard({
+      id: "card-p3",
+      title: "Periodic test card 3",
+      project: "proj-p",
+      authorRole: "verifier",
+      tags: [],
+      problem: "Problem 3",
+      solution: "Solution 3",
+      skillRefs: ["skill-p"],
+      newSkills: [],
+      effect: "Effect 3",
+      effectFiles: [{ path: effectFile, description: "eff" }],
+      evidence: "Evidence 3",
+      evidenceFiles: [{ path: evidenceFile, description: "evi" }],
+      relations: [],
+      relatedCards: [],
+      mergedFrom: [],
+    });
+    expect(await organizerFresh1.runPeriodicCheckOnce(mockPaseo)).toBeNull();
+    expect(triggerCount).toBe(2);
+  });
 });

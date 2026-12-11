@@ -54,6 +54,12 @@ interface PersistedOrganizeState {
   activeSnapshot: StagingSnapshot | null;
   recentRuns: WikiOrganizeRun[];
   /**
+   * Timestamp of the most recent organize trigger (auto-count, auto-interval, or manual).
+   * Periodic auto-organize counts from this anchor (or from first unorganized change if never triggered),
+   * never on a fixed wall-clock schedule, and always skips when there are no pending changes.
+   */
+  lastTriggeredAt: string | null;
+  /**
    * Single reusable Paseo workspace & organizer agent pinned to `<wikiRoot>`
    * so repeated organize runs never spawn new Projects or Workspaces in Paseo.
    */
@@ -66,6 +72,7 @@ const DEFAULT_ORGANIZE_STATE: PersistedOrganizeState = {
   activeRun: null,
   activeSnapshot: null,
   recentRuns: [],
+  lastTriggeredAt: null,
   persistentWorkspaceId: null,
   persistentWorkspaceDir: null,
   persistentAgentId: null,
@@ -138,10 +145,16 @@ export class WikiOrganizerService {
     try {
       const raw = await readFile(this.statePath, "utf8");
       const parsed = JSON.parse(raw) as Partial<PersistedOrganizeState>;
+      const recentRuns = Array.isArray(parsed.recentRuns) ? parsed.recentRuns : [];
       this.inMemoryState = {
         activeRun: parsed.activeRun ?? null,
         activeSnapshot: parsed.activeSnapshot ?? null,
-        recentRuns: Array.isArray(parsed.recentRuns) ? parsed.recentRuns : [],
+        recentRuns,
+        lastTriggeredAt:
+          parsed.lastTriggeredAt ??
+          parsed.activeRun?.startedAt ??
+          recentRuns[0]?.startedAt ??
+          null,
         persistentWorkspaceId: parsed.persistentWorkspaceId ?? null,
         persistentWorkspaceDir: parsed.persistentWorkspaceDir ?? null,
         persistentAgentId: parsed.persistentAgentId ?? null,
@@ -169,6 +182,127 @@ export class WikiOrganizerService {
     };
   }
 
+  private periodicTimer: ReturnType<typeof setTimeout> | null = null;
+  private periodicGetPaseo: (() => ServerPaseoApi | null) | null = null;
+  private periodicDisposed = false;
+
+  /**
+   * Starts a dynamic timer that schedules periodic auto-organize relative to the last
+   * organize trigger time (never a fixed wall-clock schedule). If no changes occurred
+   * since the last organize (`cardsSinceLastOrganize <= 0`), it does NOT trigger.
+   */
+  startPeriodicScheduler(getPaseo: () => ServerPaseoApi | null): () => void {
+    this.periodicDisposed = false;
+    this.periodicGetPaseo = getPaseo;
+    void this.reschedulePeriodicCheck();
+    return () => {
+      this.periodicDisposed = true;
+      this.periodicGetPaseo = null;
+      if (this.periodicTimer) {
+        clearTimeout(this.periodicTimer);
+        this.periodicTimer = null;
+      }
+    };
+  }
+
+  /**
+   * Recomputes the next check delay relative to `lastTriggeredAt` (or `lastOrganizedAt` /
+   * `registry.updatedAt`) and arms a single `setTimeout`. Call whenever settings change,
+   * a card is ingested, or an organize run is triggered/completed.
+   */
+  async reschedulePeriodicCheck(): Promise<void> {
+    if (this.periodicDisposed || !this.periodicGetPaseo) {
+      return;
+    }
+    if (this.periodicTimer) {
+      clearTimeout(this.periodicTimer);
+      this.periodicTimer = null;
+    }
+
+    const settings = await this.getSettings();
+    if (!settings.autoOrganizeEnabled) {
+      return;
+    }
+
+    const state = await this.loadState();
+    const intervalMs = Math.max(
+      1_000,
+      Math.round(settings.autoOrganizeIntervalHours * 60 * 60 * 1000),
+    );
+    // Cap individual setTimeout delay to <= 1 hour (also avoids 32-bit timer overflow)
+    // and re-evaluate cleanly on wakeup.
+    const maxTimerSliceMs = 60 * 60 * 1000;
+
+    let delayMs: number;
+    const anchorIso = state.lastTriggeredAt;
+    if (anchorIso && Number.isFinite(Date.parse(anchorIso))) {
+      const remaining = Date.parse(anchorIso) + intervalMs - Date.now();
+      delayMs = remaining <= 0 ? 5_000 : Math.min(remaining, maxTimerSliceMs);
+    } else {
+      // Never triggered before: inspect registry to see if there are already unorganized changes.
+      try {
+        const reg = await this.getStore().getRegistrySnapshot();
+        if (reg.cardsSinceLastOrganize >= 1) {
+          const fallbackAnchor = reg.lastOrganizedAt ?? reg.updatedAt;
+          const remaining = Date.parse(fallbackAnchor) + intervalMs - Date.now();
+          delayMs = remaining <= 0 ? 5_000 : Math.min(remaining, maxTimerSliceMs);
+        } else {
+          // No changes yet: do not fire on a fixed schedule; card insert will re-arm.
+          return;
+        }
+      } catch {
+        return;
+      }
+    }
+
+    this.periodicTimer = setTimeout(() => {
+      this.periodicTimer = null;
+      void this.runPeriodicCheckOnce();
+    }, delayMs);
+    this.periodicTimer.unref?.();
+  }
+
+  /**
+   * Executes one periodic check:
+   * - If auto-organize is disabled, an organize run is already active, or NO changes have
+   *   happened since the last organize (`cardsSinceLastOrganize <= 0`), does nothing.
+   * - Otherwise checks elapsed time since `lastTriggeredAt` (the last organize trigger,
+   *   whether manual, count-based, or interval-based). Only triggers when elapsed >= interval.
+   */
+  async runPeriodicCheckOnce(paseoOverride?: ServerPaseoApi | null): Promise<WikiOrganizeRun | null> {
+    const settings = await this.getSettings();
+    if (!settings.autoOrganizeEnabled) {
+      return null;
+    }
+    const state = await this.loadState();
+    if (state.activeRun && state.activeRun.status === "running") {
+      return null;
+    }
+
+    const reg = await this.getStore().getRegistrySnapshot();
+    // Strict rule: if no changes occurred since last organize, DO NOT organize.
+    if (reg.cardsSinceLastOrganize <= 0) {
+      return null;
+    }
+
+    const anchorIso = state.lastTriggeredAt ?? reg.lastOrganizedAt ?? reg.updatedAt;
+    const anchorMs = Date.parse(anchorIso);
+    const intervalMs = settings.autoOrganizeIntervalHours * 60 * 60 * 1000;
+    if (!Number.isFinite(anchorMs) || Date.now() - anchorMs < intervalMs) {
+      await this.reschedulePeriodicCheck();
+      return null;
+    }
+
+    const paseo = paseoOverride ?? this.periodicGetPaseo?.() ?? null;
+    if (!paseo) {
+      // PaseoApi not captured yet; retry later without resetting anchor.
+      await this.reschedulePeriodicCheck();
+      return null;
+    }
+
+    return this.triggerOrganize(paseo, "auto-interval");
+  }
+
   async maybeAutoTrigger(
     paseo: ServerPaseoApi,
     insertInfo: {
@@ -180,6 +314,9 @@ export class WikiOrganizerService {
     if (!settings.autoOrganizeEnabled) {
       return null;
     }
+    if (insertInfo.cardsSinceLastOrganize <= 0) {
+      return null;
+    }
     const state = await this.loadState();
     if (state.activeRun && state.activeRun.status === "running") {
       return null;
@@ -189,14 +326,16 @@ export class WikiOrganizerService {
       return this.triggerOrganize(paseo, "auto-count");
     }
 
-    if (insertInfo.cardsSinceLastOrganize >= 1 && insertInfo.lastOrganizedAt) {
-      const elapsedHours =
-        (Date.now() - Date.parse(insertInfo.lastOrganizedAt)) / (1000 * 60 * 60);
-      if (elapsedHours >= settings.autoOrganizeIntervalHours) {
+    const anchorIso = state.lastTriggeredAt ?? insertInfo.lastOrganizedAt;
+    if (anchorIso) {
+      const elapsedHours = (Date.now() - Date.parse(anchorIso)) / (1000 * 60 * 60);
+      if (Number.isFinite(elapsedHours) && elapsedHours >= settings.autoOrganizeIntervalHours) {
         return this.triggerOrganize(paseo, "auto-interval");
       }
     }
 
+    // Changes exist but haven't hit threshold or interval yet -> ensure relative timer is armed.
+    await this.reschedulePeriodicCheck();
     return null;
   }
 
@@ -375,10 +514,14 @@ export class WikiOrganizerService {
         activeRun: run,
         activeSnapshot: snapshot,
         recentRuns: [run, ...state.recentRuns.filter((r) => r.runId !== runId)].slice(0, 20),
+        lastTriggeredAt: startedAt,
         persistentWorkspaceId: workspaceId,
         persistentWorkspaceDir: store.rootDir,
         persistentAgentId: agentId,
       });
+
+      // Reset the periodic timer relative to THIS trigger timestamp (not a fixed schedule).
+      void this.reschedulePeriodicCheck();
 
       return run;
     });
@@ -448,6 +591,7 @@ export class WikiOrganizerService {
             ...state.recentRuns.filter((r) => r.runId !== finishedRun.runId),
           ].slice(0, 20),
         });
+        void this.reschedulePeriodicCheck();
         return finishedRun;
       } catch (error) {
         const failedRun: WikiOrganizeRun = {
@@ -465,6 +609,7 @@ export class WikiOrganizerService {
             ...state.recentRuns.filter((r) => r.runId !== failedRun.runId),
           ].slice(0, 20),
         });
+        void this.reschedulePeriodicCheck();
         return failedRun;
       }
     });

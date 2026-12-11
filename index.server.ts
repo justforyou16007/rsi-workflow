@@ -75,11 +75,13 @@ export default function contribute(server: PluginServerContext) {
   );
 
   // Boot the shared LLM Wiki directory + HTTP MCP host using persisted settings.
+  const stopPeriodicScheduler = organizer.startPeriodicScheduler(() => latestPaseoApi);
   const boot = async () => {
     const current = await getSettings();
     wikiStore = new SharedWikiStore(current.wikiRoot);
     await wikiStore.init();
     await mcpHost.start(current.mcpPort);
+    await organizer.reschedulePeriodicCheck();
   };
   void boot().catch((err) => {
     console.error("[rsi-workflow] Failed to initialize wiki store or MCP HTTP host:", err);
@@ -97,6 +99,7 @@ export default function contribute(server: PluginServerContext) {
     if (next.values.mcpPort !== prevPort || mcpHost.port === 0) {
       await mcpHost.start(next.values.mcpPort);
     }
+    await organizer.reschedulePeriodicCheck();
   });
 
   const unsubLifecycle = registerLifecycleHooks(server, {
@@ -222,6 +225,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   return async () => {
+    stopPeriodicScheduler();
     unsubSettings();
     unsubLifecycle();
     unsubCreatedCapture();

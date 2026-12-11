@@ -133,8 +133,8 @@ export function RsiSettingsScreen({ theme }: PluginSurfaceProps) {
             placeholder="5"
           />
           <SettingsInput
-            label="时间间隔阈值（小时）"
-            hint="距上次整理超过该小时数且至少有 1 张新卡时自动触发整理（默认 24）"
+            label="定期整理间隔（小时）"
+            hint="从上次触发整理（自动或手动）起经过该小时数、且期间确有知识库变更时才自动整理；无变更则跳过（默认 24）"
             initialValue={String(values.autoOrganizeIntervalHours)}
             onChangeText={(text) => {
               const parsed = Number.parseFloat(text);
