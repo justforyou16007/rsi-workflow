@@ -5,6 +5,7 @@ import path from "node:path";
 import type { RsiSettingsValues } from "../../shared/settings.js";
 import type { WikiOrganizeRun } from "../../shared/types.js";
 import type { ServerPaseoApi } from "../paseo-types.js";
+import { resolveAutoModeId } from "../workflow/provider-resolver.js";
 import { atomicWriteJson, withAtomicLock } from "./lock.js";
 import { SharedWikiStore, type StagingSnapshot } from "./store.js";
 
@@ -401,7 +402,17 @@ export class WikiOrganizerService {
     }
 
     // 2. Find or reuse the single `wiki-organizer` agent inside that workspace.
+    //    If an older organizer agent was created in a non-auto mode (e.g. "default"),
+    //    archive it and recreate in auto mode so organize runs never stall for approval.
+    const autoModeId = await resolveAutoModeId(paseo, provider, wikiRoot);
+    const isNonAutoMode = (modeId: string | null | undefined): boolean => {
+      if (!autoModeId) return false;
+      const m = (modeId ?? "").trim().toLowerCase();
+      return !m || m === "default" || m === "plan";
+    };
+
     let reusableAgentId: string | null = null;
+    let staleNonAutoAgentId: string | null = null;
 
     if (state.persistentAgentId) {
       try {
@@ -412,14 +423,18 @@ export class WikiOrganizerService {
           refreshed.agent.status !== "closed" &&
           refreshed.agent.workspaceId === workspaceId
         ) {
-          reusableAgentId = refreshed.agent.id;
+          if (isNonAutoMode(refreshed.agent.currentModeId)) {
+            staleNonAutoAgentId = refreshed.agent.id;
+          } else {
+            reusableAgentId = refreshed.agent.id;
+          }
         }
       } catch {
         reusableAgentId = null;
       }
     }
 
-    if (!reusableAgentId) {
+    if (!reusableAgentId && !staleNonAutoAgentId) {
       try {
         const agentsRes = await paseo.agents.list({ page: { limit: 100 } });
         const found = agentsRes.entries.find(
@@ -431,7 +446,11 @@ export class WikiOrganizerService {
               entry.agent.title === "wiki-organizer"),
         );
         if (found) {
-          reusableAgentId = found.agent.id;
+          if (isNonAutoMode(found.agent.currentModeId)) {
+            staleNonAutoAgentId = found.agent.id;
+          } else {
+            reusableAgentId = found.agent.id;
+          }
         }
       } catch {
         // Fall through to create a fresh agent in the single workspace.
@@ -443,10 +462,15 @@ export class WikiOrganizerService {
       return { workspaceId, agentId: reusableAgentId };
     }
 
+    if (staleNonAutoAgentId) {
+      await paseo.agents.ref(staleNonAutoAgentId).archive().catch(() => {});
+    }
+
     const createdAgent = await paseo.workspaces.ref(workspaceId).agents.create({
       title: "wiki-organizer",
       config: {
         provider,
+        ...(autoModeId ? { modeId: autoModeId } : {}),
       },
       prompt,
       labels: {

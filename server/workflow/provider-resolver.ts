@@ -17,6 +17,68 @@ export function formatProviderSpec(provider: string | null, model: string | null
   return `${p}/${m}`;
 }
 
+export function extractProviderName(providerSpec: string): string {
+  const trimmed = providerSpec.trim();
+  const slashIdx = trimmed.indexOf("/");
+  return (slashIdx > 0 ? trimmed.slice(0, slashIdx) : trimmed).toLowerCase();
+}
+
+const AUTO_MODE_PREFERENCE_ORDER = [
+  "auto",
+  "auto-review",
+  "acceptEdits",
+  "full-access",
+  "bypassPermissions",
+] as const;
+
+/**
+ * Selects the best automatic (non-blocking) `modeId` supported by the target provider:
+ * 1. Queries `paseo.providers.listModes(providerName, { cwd })` first so we never send a
+ *    mode rejected by the current provider or transport (e.g. Claude Bedrock/Vertex where
+ *    `auto` is hidden and `acceptEdits` / `bypassPermissions` is available).
+ * 2. Picks the first available mode in preference order: `auto` -> `auto-review` ->
+ *    `acceptEdits` -> `full-access` -> `bypassPermissions` (or any mode whose id/label
+ *    contains "auto").
+ * 3. If `listModes` fails or is unavailable on older daemons, falls back to `"auto"` for
+ *    known providers (`claude`, `codex`) and `undefined` otherwise so creation never breaks.
+ */
+export async function resolveAutoModeId(
+  paseo: ServerPaseoApi,
+  providerSpec: string,
+  cwd?: string,
+): Promise<string | undefined> {
+  const providerName = extractProviderName(providerSpec);
+  try {
+    if (typeof paseo.providers?.listModes === "function") {
+      const res = await paseo.providers.listModes(providerName, cwd ? { cwd } : undefined);
+      const modes = res.modes ?? [];
+      if (modes.length > 0) {
+        const byId = new Map(modes.map((m) => [m.id, m]));
+        for (const preferred of AUTO_MODE_PREFERENCE_ORDER) {
+          if (byId.has(preferred)) {
+            return preferred;
+          }
+        }
+        const fuzzyAuto = modes.find(
+          (m) =>
+            m.id.toLowerCase().includes("auto") ||
+            m.label.toLowerCase().includes("auto"),
+        );
+        if (fuzzyAuto) {
+          return fuzzyAuto.id;
+        }
+      }
+    }
+  } catch {
+    // Fall through to safe provider fallback below.
+  }
+
+  if (providerName === "claude" || providerName === "codex") {
+    return "auto";
+  }
+  return undefined;
+}
+
 export async function resolveRoleProvider(
   paseo: ServerPaseoApi,
   input: ProviderResolveInput,

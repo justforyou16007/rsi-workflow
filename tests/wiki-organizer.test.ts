@@ -232,7 +232,7 @@ describe("SharedWikiStore organize snapshot, concurrent insert preservation, and
 
     const openCalls: string[] = [];
     const createWorkspaceCalls: unknown[] = [];
-    const createdAgents: Array<{ workspaceId: string; title: string }> = [];
+    const createdAgents: Array<{ workspaceId: string; title: string; modeId?: string }> = [];
     const sentPrompts: Array<{ agentId: string; prompt: string }> = [];
 
     let liveWorkspace: { id: string; workspaceDirectory: string; archivingAt: null } | null = null;
@@ -242,6 +242,7 @@ describe("SharedWikiStore organize snapshot, concurrent insert preservation, and
       title: string;
       status: "idle";
       archivedAt: null;
+      currentModeId: string | null;
       labels: Record<string, string>;
     } | null = null;
 
@@ -265,14 +266,23 @@ describe("SharedWikiStore organize snapshot, concurrent insert preservation, and
         ref: (wsId: string) => ({
           refresh: async () => (liveWorkspace && liveWorkspace.id === wsId ? liveWorkspace : null),
           agents: {
-            create: async (opts: { title: string; labels?: Record<string, string> }) => {
-              createdAgents.push({ workspaceId: wsId, title: opts.title });
+            create: async (opts: {
+              title: string;
+              config?: { modeId?: string };
+              labels?: Record<string, string>;
+            }) => {
+              createdAgents.push({
+                workspaceId: wsId,
+                title: opts.title,
+                modeId: opts.config?.modeId,
+              });
               liveAgent = {
                 id: "agt_wiki_org_single",
                 workspaceId: wsId,
                 title: opts.title,
                 status: "idle",
                 archivedAt: null,
+                currentModeId: opts.config?.modeId ?? "default",
                 labels: opts.labels ?? {},
               };
               return { id: liveAgent.id };
@@ -290,11 +300,19 @@ describe("SharedWikiStore organize snapshot, concurrent insert preservation, and
           send: async (prompt: string) => {
             sentPrompts.push({ agentId, prompt });
           },
+          archive: async () => ({ archivedAt: new Date().toISOString() }),
         }),
       },
       providers: {
         listAvailable: async () => ({ providers: [{ provider: "claude" }] }),
         listModels: async () => ({ models: [{ id: "sonnet", isDefault: true }] }),
+        listModes: async () => ({
+          modes: [
+            { id: "default", label: "Always Ask" },
+            { id: "acceptEdits", label: "Accept File Edits" },
+            { id: "auto", label: "Auto mode" },
+          ],
+        }),
       },
     } as unknown as ServerPaseoApi;
 
@@ -304,13 +322,15 @@ describe("SharedWikiStore organize snapshot, concurrent insert preservation, and
       stateDir,
     );
 
-    // Trigger Organize #1: opens ONE workspace at wikiRoot and creates ONE wiki-organizer agent
+    // Trigger Organize #1: opens ONE workspace at wikiRoot and creates ONE wiki-organizer agent in auto mode
     const run1 = await organizer.triggerOrganize(mockPaseo, "manual");
     expect(run1.workspaceId).toBe("wks_wiki_single");
     expect(run1.agentId).toBe("agt_wiki_org_single");
     expect(openCalls).toEqual([store.rootDir]);
     expect(createWorkspaceCalls).toHaveLength(0);
-    expect(createdAgents).toHaveLength(1);
+    expect(createdAgents).toEqual([
+      { workspaceId: "wks_wiki_single", title: "wiki-organizer", modeId: "auto" },
+    ]);
     expect(sentPrompts).toHaveLength(0);
 
     // Finish Run #1
@@ -362,12 +382,14 @@ describe("SharedWikiStore organize snapshot, concurrent insert preservation, and
               workspaceId: "wks_periodic",
               status: "idle",
               archivedAt: null,
+              currentModeId: "auto",
             },
             project: null,
           }),
           send: async () => {
             triggerCount += 1;
           },
+          archive: async () => ({ archivedAt: new Date().toISOString() }),
         }),
       },
       providers: {
@@ -483,5 +505,79 @@ describe("SharedWikiStore organize snapshot, concurrent insert preservation, and
     });
     expect(await organizerFresh1.runPeriodicCheckOnce(mockPaseo)).toBeNull();
     expect(triggerCount).toBe(2);
+  });
+
+  it("replaces an older non-auto organizer session with a fresh auto-mode session inside the same workspace", async () => {
+    const store = new SharedWikiStore(wikiDir);
+    await store.init();
+    const stateDir = path.join(tmpDir, "org-upgrade-mode-state");
+
+    const archivedAgents: string[] = [];
+    const createdAgents: Array<{ title: string; modeId?: string }> = [];
+
+    const mockPaseo = {
+      workspaces: {
+        list: async () => ({
+          entries: [
+            { id: "wks_existing", workspaceDirectory: store.rootDir, archivingAt: null },
+          ],
+        }),
+        ref: (wsId: string) => ({
+          refresh: async () => ({ id: wsId, workspaceDirectory: store.rootDir, archivingAt: null }),
+          agents: {
+            create: async (opts: { title: string; config?: { modeId?: string } }) => {
+              createdAgents.push({ title: opts.title, modeId: opts.config?.modeId });
+              return { id: "agt_new_auto" };
+            },
+          },
+        }),
+      },
+      agents: {
+        list: async () => ({
+          entries: [
+            {
+              agent: {
+                id: "agt_old_default",
+                workspaceId: "wks_existing",
+                title: "wiki-organizer",
+                status: "idle",
+                archivedAt: null,
+                currentModeId: "default",
+                labels: { rsiRole: "wiki-organizer" },
+              },
+            },
+          ],
+        }),
+        ref: (agentId: string) => ({
+          archive: async () => {
+            archivedAgents.push(agentId);
+            return { archivedAt: new Date().toISOString() };
+          },
+        }),
+      },
+      providers: {
+        listAvailable: async () => ({ providers: [{ provider: "claude" }] }),
+        listModels: async () => ({ models: [{ id: "sonnet", isDefault: true }] }),
+        listModes: async () => ({
+          modes: [
+            { id: "default", label: "Always Ask" },
+            { id: "acceptEdits", label: "Accept File Edits" },
+            { id: "auto", label: "Auto mode" },
+          ],
+        }),
+      },
+    } as unknown as ServerPaseoApi;
+
+    const organizer = new WikiOrganizerService(
+      () => store,
+      async () => rsiSettingsSchema.parse({}),
+      stateDir,
+    );
+
+    const run = await organizer.triggerOrganize(mockPaseo, "manual");
+    expect(archivedAgents).toEqual(["agt_old_default"]);
+    expect(createdAgents).toEqual([{ title: "wiki-organizer", modeId: "auto" }]);
+    expect(run.workspaceId).toBe("wks_existing");
+    expect(run.agentId).toBe("agt_new_auto");
   });
 });

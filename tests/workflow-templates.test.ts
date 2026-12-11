@@ -34,10 +34,23 @@ describe("WorkflowOrchestrator launch & synchronous dual-worktree task.md refres
   it("creates isolated worker & verifier sessions, writes peer-aware task.md + CLAUDE.md paths, and refreshes both synchronously", async () => {
     const sentMessages: Array<{ agentId: string; text: string }> = [];
     const createdWorkspaces: Array<{ title?: string; source: unknown }> = [];
-    const createdAgents: Array<{ title?: string | null; provider: string }> = [];
+    const createdAgents: Array<{
+      title?: string | null;
+      provider: string;
+      modeId?: string;
+    }> = [];
 
     let wsCount = 0;
     const mockPaseo = {
+      providers: {
+        listModes: async () => ({
+          modes: [
+            { id: "default", label: "Always Ask" },
+            { id: "acceptEdits", label: "Accept File Edits" },
+            { id: "auto", label: "Auto mode" },
+          ],
+        }),
+      },
       workspaces: {
         create: async (opts: { title?: string; source: unknown }) => {
           wsCount += 1;
@@ -51,11 +64,12 @@ describe("WorkflowOrchestrator launch & synchronous dual-worktree task.md refres
             agents: {
               create: async (agentOpts: {
                 title?: string | null;
-                config: { provider: string };
+                config: { provider: string; modeId?: string };
               }) => {
                 createdAgents.push({
                   title: agentOpts.title,
                   provider: agentOpts.config.provider,
+                  modeId: agentOpts.config.modeId,
                 });
                 return {
                   id: isWorker ? "agt_worker01" : "agt_verifier01",
@@ -102,8 +116,8 @@ describe("WorkflowOrchestrator launch & synchronous dual-worktree task.md refres
 
     expect(createdWorkspaces).toHaveLength(2);
     expect(createdAgents).toEqual([
-      { title: "worker", provider: "claude/gemini-4-neon[1m]" },
-      { title: "verifier", provider: "claude/gemini-4-neon[1m]" },
+      { title: "worker", provider: "claude/gemini-4-neon[1m]", modeId: "auto" },
+      { title: "verifier", provider: "claude/gemini-4-neon[1m]", modeId: "auto" },
     ]);
     expect(run.taskRevision).toBe(1);
 

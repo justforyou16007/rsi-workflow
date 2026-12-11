@@ -8,7 +8,7 @@ import { ProjectInstaller } from "../project/installer.js";
 import { WorkflowStore } from "../state/workflow-store.js";
 import { renderRoleTaskMd } from "../templates/task-md.js";
 import { atomicWriteFile, expandHomePath } from "../wiki/lock.js";
-import { resolveWorkerAndVerifierProviders } from "./provider-resolver.js";
+import { resolveAutoModeId, resolveWorkerAndVerifierProviders } from "./provider-resolver.js";
 
 export interface LaunchWorkflowInput {
   projectRootPath: string;
@@ -110,12 +110,19 @@ export class WorkflowOrchestrator {
       throw new Error("Paseo 未返回新创建的 worktree 目录路径，无法写入 task.md。");
     }
 
-    // 2. Create the named `worker` and `verifier` sessions without initial prompt first
+    // 2. Resolve auto mode for worker & verifier so neither stalls waiting on interactive prompts,
+    //    then create the named `worker` and `verifier` sessions without initial prompt first
     //    so both agent IDs exist before writing peer-aware task.md files.
+    const [workerModeId, verifierModeId] = await Promise.all([
+      resolveAutoModeId(paseo, workerProvider, workerWorktreePath),
+      resolveAutoModeId(paseo, verifierProvider, verifierWorktreePath),
+    ]);
+
     const workerAgent = await workerWorkspace.agents.create({
       title: "worker",
       config: {
         provider: workerProvider,
+        ...(workerModeId ? { modeId: workerModeId } : {}),
       },
       labels: {
         rsiRole: "worker",
@@ -127,6 +134,7 @@ export class WorkflowOrchestrator {
       title: "verifier",
       config: {
         provider: verifierProvider,
+        ...(verifierModeId ? { modeId: verifierModeId } : {}),
       },
       labels: {
         rsiRole: "verifier",
