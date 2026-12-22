@@ -1,13 +1,15 @@
 # RSI Workflow — Paseo 插件 & 共享原子 LLM Wiki MCP
 
-基于 Paseo 插件机制实现的 **主会话 ↔ Worker ↔ Verifier** 协作工作流插件与多项目共享 **LLM Wiki MCP** 服务，全程在 Paseo 前端界面操作，无需命令行。
+基于 Paseo 插件机制实现的 **主会话只读取证，Worker ↔ Verifier 独立协作** 协作工作流插件与多项目共享 **LLM Wiki MCP** 服务，全程在 Paseo 前端界面操作，无需命令行。
+
+用户询问进度或验收结果时，主会话通过 `rsi_get_workflow_status` 定位两个 worktree，自行只读核查 `task.md`、`.rsi-evidence.md`、提交及日志。双方只互相交接，不向主会话报送结果或求助。遇到阻塞先记录再暂停，用户确认后通过任务刷新补充信息。启动及确认后的任务刷新仍由插件下发。
 
 ## 核心能力
 
 1. **主会话驱动的三角色 Worktree 隔离协作**：
    - 在项目安装 `CLAUDE.md` 后，直接在**项目主会话的对话**中与 AI 反复讨论并敲定「精确的任务详情」和「如何验证的详情」；
    - 用户确认后，**主会话自动调用内置的 `rsi-workflow` MCP 工具（`rsi_launch_workflow`）**，在 Paseo 中创建两个 git worktree 隔离工作区及命名会话 `worker`、`verifier`（默认继承主会话模型，可按角色覆盖）；
-   - 自动写入双侧 `task.md`（含三方真实 Agent ID / Worktree 路径 / 分支）并同步更新双侧 `CLAUDE.md` 中的任务文件位置；
+   - 自动写入双侧 `task.md`（含执行双方 Agent ID / Worktree 路径 / 分支）并同步更新双侧 `CLAUDE.md` 中的任务文件位置；
    - 后续主会话中修正任务或验收标准后，**主会话自动调用 `rsi_refresh_task`** 同步刷新双方 `task.md` 并通知双方重读；工作区 `RSI 面板` 负责实时展示状态、会话跳转与可选手动兜底。
 2. **多项目共享、由项目 Subagent 直接驱动的原子 LLM Wiki MCP（完整落实 Karpathy LLM Wiki 三层思想，彻底无 60s 超时且不污染 Paseo workspace 列表）**：
    - 默认存储于 `~/.rsi-wiki`（可在设置页修改），采用三层结构：**不可变原始层**（`raw/assets/sha256/`）+ **编译知识层**（`cards/`、`concepts/` 跨项目概念综合页、`skills/`、`index.md`、`log.md`）+ **规则层**（`SCHEMA.md` + 后台规则闸门）；

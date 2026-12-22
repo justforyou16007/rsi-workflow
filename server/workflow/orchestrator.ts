@@ -10,6 +10,8 @@ import { renderRoleTaskMd } from "../templates/task-md.js";
 import { atomicWriteFile, expandHomePath } from "../wiki/lock.js";
 import { resolveAutoModeId, resolveWorkerAndVerifierProviders } from "./provider-resolver.js";
 
+const ROLE_BOUNDARY = "仅与 task.md 中的对端角色交接，禁止联系主会话。交付、验证、归档和阻塞均须在自己的 .rsi-evidence.md 留证；需要用户确认时暂停。";
+
 export interface LaunchWorkflowInput {
   projectRootPath: string;
   projectDisplayName: string;
@@ -122,6 +124,7 @@ export class WorkflowOrchestrator {
       title: "worker",
       config: {
         provider: workerProvider,
+        systemPrompt: ROLE_BOUNDARY,
         ...(workerModeId ? { modeId: workerModeId } : {}),
       },
       labels: {
@@ -134,6 +137,7 @@ export class WorkflowOrchestrator {
       title: "verifier",
       config: {
         provider: verifierProvider,
+        systemPrompt: ROLE_BOUNDARY,
         ...(verifierModeId ? { modeId: verifierModeId } : {}),
       },
       labels: {
@@ -191,7 +195,7 @@ export class WorkflowOrchestrator {
           [
             `你是本项目的 **worker**（Run ID: \`${run.runId}\`, Revision \`v${run.taskRevision}\`）。`,
             `请先阅读本工作目录的 \`CLAUDE.md\` 与 \`task.md\`（路径：\`${path.join(workerWorktreePath, "task.md")}\`）。`,
-            `动手前必须先按约束 dispatch subagent 检索共享 \`llm-wiki\`（未命中再检索互联网知识，仍缺失则通知主会话询问用户）。`,
+            `动手前必须先按约束 dispatch subagent 检索共享 \`llm-wiki\`（未命中再检索互联网知识，仍缺失则记录阻塞并暂停）。`,
             `完成交付并本地 \`git commit\` 后，直接调用 \`send_agent_prompt\` 通知 **verifier**（\`${verifierAgent.id}\`）。`,
           ].join("\n"),
         ),
@@ -235,8 +239,8 @@ export class WorkflowOrchestrator {
     const warnings: string[] = [];
 
     if (input.notifyAgents) {
-      const workerMsg = `主会话已刷新任务至 Revision \`v${updated.taskRevision}\`（标题：${updated.taskTitle}）。请立即重新阅读本目录的 \`task.md\`，按最新任务详情和验证标准继续执行。`;
-      const verifierMsg = `主会话已刷新任务至 Revision \`v${updated.taskRevision}\`（标题：${updated.taskTitle}）。请立即重新阅读本目录的 \`task.md\`，按最新验证标准核验后续交付。`;
+      const workerMsg = `${ROLE_BOUNDARY} 插件已刷新任务至 Revision \`v${updated.taskRevision}\`（标题：${updated.taskTitle}）。请立即重新阅读本目录的 \`task.md\`，按最新任务详情和验证标准继续执行。`;
+      const verifierMsg = `${ROLE_BOUNDARY} 插件已刷新任务至 Revision \`v${updated.taskRevision}\`（标题：${updated.taskTitle}）。请立即重新阅读本目录的 \`task.md\`，按最新验证标准核验后续交付。`;
 
       try {
         await paseo.agents.ref(updated.workerAgentId).send(workerMsg);

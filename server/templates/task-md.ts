@@ -20,7 +20,7 @@ export function renderRoleTaskMd(
     ? [
         "### Worker 执行清单",
         "",
-        "1. 每次动手前先 dispatch subagent 检索共享 `llm-wiki`：先调 `wiki_list_index` 浏览总目录（可配合 `wiki_query` 过滤），再调 `wiki_get_card` / `wiki_get_concept` / `wiki_get_skill` 顺着卡片的 `relations` 与 `incomingRelations` 追溯历史做法、效果、证据与对应 skill；未命中则检索 GitHub Issue / Google 等互联网知识；仍不足以行动时，通过 `send_agent_prompt` 通知主会话向用户确认。",
+        "1. 每次动手前先 dispatch subagent 检索共享 `llm-wiki`：先调 `wiki_list_index` 浏览总目录（可配合 `wiki_query` 过滤），再调 `wiki_get_card` / `wiki_get_concept` / `wiki_get_skill` 顺着卡片的 `relations` 与 `incomingRelations` 追溯历史做法、效果、证据与对应 skill；未命中则检索 GitHub Issue / Google 等互联网知识；仍不足以行动时，记录阻塞并暂停。",
         "2. 独立、输入输出可验证的子任务（如跑长测、提交作业、监控日志等）必须交由 subagent 执行。",
         "3. 完成任务产出并自检后，先在当前 worktree 提交本地 `git commit`（严禁未经授权 `git push`）。",
         `4. 使用 \`send_agent_prompt\` 直接通知 **verifier**（\`agentId: ${peerAgentId}\`），消息中必须附带：任务版本号 \`v${run.taskRevision}\`、分支 \`${selfBranch}\` 与 commit hash、worktree 路径 \`${selfWorktree}\`、变更摘要及本机测试/产物文件路径。`,
@@ -29,14 +29,11 @@ export function renderRoleTaskMd(
     : [
         "### Verifier 验证清单",
         "",
-        "1. 每次验证前先 dispatch subagent 检索共享 `llm-wiki`（`wiki_list_index` -> `wiki_get_card`/`wiki_get_concept`/`wiki_get_skill` 顺关系链追溯历史验收经验、常见坑与关联 skills）；未命中则查阅互联网知识；缺少关键验收信息时，通过 `send_agent_prompt` 通知主会话向用户确认。",
+        "1. 每次验证前先 dispatch subagent 检索共享 `llm-wiki`（`wiki_list_index` -> `wiki_get_card`/`wiki_get_concept`/`wiki_get_skill` 顺关系链追溯历史验收经验、常见坑与关联 skills）；未命中则查阅互联网知识；缺少关键验收信息时，记录阻塞并暂停。",
         "2. 独立、输入输出可验证的验证子任务（如运行测试集、监控基准脚本等）必须交由 subagent 执行。",
         `3. 收到 **worker**（\`agentId: ${peerAgentId}\`）交付通知后，在当前隔离 worktree 中读取或检出 worker 的交付分支/commit（如 \`git fetch "${peerWorktree}" "${peerBranch}"\` 后在本地分支核验），严格按下方「如何验证的详情」独立验证，不得盲信自述。`,
         "4. 验证完成后，**先** dispatch subagent 调用 `wiki_begin_ingest`（传入本机效果/证据文件）-> 在隔离目录中编译四段式卡片、引用或创建 `wiki/skills`、建立卡片关系并更新概念页 -> 调用 `wiki_commit_ingest` 通过规则闸门原子归档。",
         `5. 归档完成后，直接调用 \`send_agent_prompt\` 通知 **worker**（\`agentId: ${peerAgentId}\`），明确给出 \`PASS\` / \`FAIL\` 结论、缺陷清单与本机证据路径，并附上本次归档的 wiki 卡片 ID 与摘要，提醒 worker 归档 worker 侧知识。`,
-        run.mainAgentId
-          ? `6. 若最终结论为 \`PASS\`，同步调用 \`send_agent_prompt\` 通知 **主会话**（\`agentId: ${run.mainAgentId}\`）汇报验收通过与最终 commit。`
-          : "6. 若最终结论为 `PASS`，在总结中清晰列出验收通过结论与最终 commit 供主会话查阅。",
       ];
 
   return [
@@ -52,9 +49,13 @@ export function renderRoleTaskMd(
     "",
     "| 角色 | Agent ID | Workspace ID | Worktree 路径 | Git 分支 |",
     "| --- | --- | --- | --- | --- |",
-    `| 主会话 (main) | \`${run.mainAgentId ?? "未绑定"}\` | \`${run.mainWorkspaceId}\` | \`${run.projectRootPath}\` | - |`,
     `| 当前角色 (${role}) | \`${selfAgentId}\` | \`${selfWorkspaceId}\` | \`${selfWorktree}\` | \`${selfBranch}\` |`,
     `| 对端角色 (${peerRole}) | \`${peerAgentId}\` | \`${peerWorkspaceId}\` | \`${peerWorktree}\` | \`${peerBranch}\` |`,
+    "",
+    `只允许向对端 ${peerRole} 发送交付、验收和归档消息。禁止联系主会话，包括 PASS、FAIL、阻塞和授权请求。`,
+    "每次交付、验收、归档或阻塞时，在本目录的 .rsi-evidence.md 追加一条记录，不覆盖历史，也不要将此文件提交到 Git。",
+    `记录：${run.runId} / v${run.taskRevision} / ${role} / 时间 / 状态 / 交付 commit / 实际结果及证据文件路径 / Wiki 卡片 ID 或待确认事项。未知项写明未确认。`,
+    "缺少关键知识、决策或用户明确授权时，记录原因与所需授权范围，暂停相关操作。不得自行授权。",
     "",
     "## 角色职责",
     "",

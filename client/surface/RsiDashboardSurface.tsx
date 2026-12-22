@@ -231,7 +231,7 @@ export function RsiDashboardScreen({ theme, layout, navigation }: PluginScreenPr
       <RsiSectionTitle
         theme={theme}
         title="RSI Workflow"
-        subtitle="主会话 <-> Worker <-> Verifier 工作区编排与多项目共享原子 LLM Wiki"
+        subtitle="主会话只读取证 · Worker ↔ Verifier 独立协作 · 共享 LLM Wiki"
         trailing={
           <RsiButton
             theme={theme}
@@ -306,7 +306,7 @@ export function RsiDashboardScreen({ theme, layout, navigation }: PluginScreenPr
                 第 3 步（自动启动协作）：你在聊天中确认后，主会话会自动调用 `rsi_launch_workflow` 创建隔离的 `worker` 和 `verifier` worktree 工作区并写入双方 `task.md` 与 `CLAUDE.md` 路径，无需手填表单。
               </Text>
               <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
-                第 4 步（修正与知识沉淀）：后续在主会话修改需求时，主会话会自动调用 `rsi_refresh_task` 同步刷新双方 `task.md`；`worker` 与 `verifier` 直接点对点通知并将知识沉淀至共享 LLM Wiki。
+                第 4 步（查询与修正）：提问时主会话自行查看双方工作目录中的证据，不打断执行。后续在主会话修改需求时，主会话会自动调用 `rsi_refresh_task` 同步刷新双方 `task.md`；`worker` 与 `verifier` 直接点对点通知并将知识沉淀至共享 LLM Wiki。
               </Text>
             </View>
           </RsiCard>

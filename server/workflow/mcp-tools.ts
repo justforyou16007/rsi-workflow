@@ -1,3 +1,4 @@
+import type { WorkflowRun } from "../../shared/types.js";
 import path from "node:path";
 import { z } from "zod";
 import type { ServerPaseoApi } from "../paseo-types.js";
@@ -168,6 +169,17 @@ async function resolveMainCallerContext(
   };
 }
 
+// Session addresses stay in the plugin for orchestration and UI navigation.
+function evidenceLocation(run: WorkflowRun) {
+  return {
+    runId: run.runId, taskTitle: run.taskTitle, taskRevision: run.taskRevision,
+    status: run.status, updatedAt: run.updatedAt,
+    workerWorktreePath: run.workerWorktreePath, workerBranch: run.workerBranch,
+    verifierWorktreePath: run.verifierWorktreePath, verifierBranch: run.verifierBranch,
+    evidenceFile: ".rsi-evidence.md",
+  };
+}
+
 export function buildWorkflowMcpTools(
   deps: WorkflowMcpDeps,
   reqCtx: WorkflowMcpRequestContext,
@@ -235,7 +247,7 @@ export function buildWorkflowMcpTools(
         return {
           ok: true,
           message: `已自动创建隔离 worktree 工作区并启动 worker 与 verifier 会话（${run.runId}，Revision v${run.taskRevision}）`,
-          run,
+          run: evidenceLocation(run),
         };
       },
     },
@@ -305,13 +317,14 @@ export function buildWorkflowMcpTools(
           ok: true,
           message: `已同步刷新 worker 与 verifier 两侧的 task.md 至 v${result.run.taskRevision}`,
           ...result,
+          run: evidenceLocation(result.run),
         };
       },
     },
     {
       name: "rsi_get_workflow_status",
       description:
-        "查看当前项目（或指定 runId）的 RSI 工作流状态、worker/verifier 会话 ID、worktree 路径、分支与当前 task.md 版本号。",
+        "只读定位工作流。回答用户问题时亲自查看两个 worktree 的 task.md、.rsi-evidence.md、提交和日志，不得联系执行角色或刷新任务。状态标签不代表验收结论。",
       inputSchema: {
         type: "object",
         properties: {
@@ -328,16 +341,15 @@ export function buildWorkflowMcpTools(
       },
       handler: async (rawArgs) => {
         const args = GetStatusToolArgsSchema.parse(rawArgs);
-        if (args.runId?.trim()) {
-          const run = await deps.workflowStore.getRun(args.runId.trim());
-          return { runs: run ? [run] : [] };
-        }
-        const rawRoot = args.projectRootPath?.trim() || reqCtx.callerCwd?.trim();
-        const filterPath = rawRoot ? expandHomePath(rawRoot) : undefined;
-        const runs = await deps.workflowStore.listRuns(
-          filterPath ? { projectRootPath: filterPath } : undefined,
-        );
-        return { runs };
+        const root = args.projectRootPath?.trim() || reqCtx.callerCwd?.trim();
+        if (!root && !args.runId) throw new Error("请指定当前项目目录或 runId。");
+        const runs = await deps.workflowStore.listRuns();
+        return {
+          runs: runs.filter(run => args.runId
+            ? run.runId === args.runId.trim()
+            : normalizeComparePath(run.projectRootPath) === normalizeComparePath(root!)
+          ).map(evidenceLocation),
+        };
       },
     },
   ];
@@ -373,7 +385,7 @@ export async function handleWorkflowMcpRpcMessage(
         },
         serverInfo: {
           name: "rsi-workflow",
-          version: "0.0.3",
+          version: "0.0.10",
         },
       },
     };

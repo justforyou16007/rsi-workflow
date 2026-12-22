@@ -156,10 +156,12 @@ describe("Main-session rsi-workflow MCP tools (/workflow-mcp)", () => {
       expect(launchJson.result.isError).toBeUndefined();
       const launchPayload = JSON.parse(launchJson.result.content[0].text) as {
         ok: boolean;
-        run: { runId: string; mainAgentId: string; taskRevision: number };
+        run: { runId: string; workerWorktreePath: string; taskRevision: number };
       };
       expect(launchPayload.ok).toBe(true);
-      expect(launchPayload.run.mainAgentId).toBe("agt_main_1");
+      expect(launchPayload.run.workerWorktreePath).toBe(workerDir);
+      expect(launchPayload.run).not.toHaveProperty("workerAgentId");
+      expect((await workflowStore.getRun(launchPayload.run.runId))?.mainAgentId).toBe("agt_main_1");
       expect(launchPayload.run.taskRevision).toBe(1);
 
       // Verify uncommitted CLAUDE.md from project root was carried into both worktrees and updated with task.md path
@@ -194,6 +196,23 @@ describe("Main-session rsi-workflow MCP tools (/workflow-mcp)", () => {
       expect(verifierTaskV2).toContain("v2");
       expect(verifierTaskV2).toContain("UTF-8 BOM");
       expect(sentMessages).toHaveLength(4);
+      const status = await fetch(host.workflowMcpUrl, {
+        method: "POST", headers,
+        body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call",
+          params: { name: "rsi_get_workflow_status", arguments: {} } }),
+      });
+      const reply = await status.json() as { result: { content: { text: string }[] } };
+      const [location] = JSON.parse(reply.result.content[0].text).runs;
+      expect(location).toMatchObject({ workerWorktreePath: workerDir,
+        verifierWorktreePath: verifierDir, taskRevision: 2, evidenceFile: ".rsi-evidence.md" });
+      expect(location).not.toHaveProperty("verifierAgentId");
+      expect(sentMessages).toHaveLength(4);
+      for (const dir of [workerDir, verifierDir]) {
+        const task = await readFile(path.join(dir, "task.md"), "utf8");
+        expect(task).not.toContain("agt_main_1");
+        expect(task).toContain("禁止联系主会话");
+        expect(task).toContain(".rsi-evidence.md");
+      }
     } finally {
       await host.stop();
     }
