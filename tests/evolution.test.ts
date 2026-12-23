@@ -1,0 +1,197 @@
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it, vi } from "vitest";
+import { EvolutionService } from "../server/evolution/service.js";
+import { parseGoals } from "../server/evolution/actors.js";
+import type { ServerPaseoApi } from "../server/paseo-types.js";
+import { rsiSettingsSchema } from "../shared/settings.js";
+
+function git(cwd: string, ...args: string[]) {
+  return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+}
+
+describe("项目演进", () => {
+  it("validates priority and unique goal ids", () => {
+    expect(
+      parseGoals("## G001 [P2] 性能\n## G002 [P0] 正确性").get("G002")
+    ).toBe(0);
+    expect(() => parseGoals("## G001 [P9] 无效")).toThrow();
+    expect(() => parseGoals("## G001 [P0] 一\n## G001 [P2] 二")).toThrow();
+  });
+  it.each(["improved", "failed tests", "no gain"] as const)(
+    "runs a real git cycle: %s",
+    async (scenario) => {
+      const root = mkdtempSync(join(tmpdir(), "evolution-test-"));
+      const service = new EvolutionService(async () =>
+        rsiSettingsSchema.parse({
+          workerProviderOverride: "claude",
+          verifierProviderOverride: "claude",
+        })
+      );
+      const scans: string[] = [];
+      let checked = "";
+      let scheduled = 0;
+      const paseo = {
+        agents: {
+          create: async ({
+            cwd,
+            labels,
+          }: {
+            cwd: string;
+            labels: { rsiRole: string };
+          }) => ({
+            archive: async () => {},
+            run: async (prompt: string) => {
+              let reply: unknown;
+              switch (labels.rsiRole) {
+                case "producers":
+                  expect(git(cwd, "remote")).toBe("");
+                  expect(git(cwd, "branch", "--list", "evolution")).toBe("");
+                  scans.push(git(cwd, "rev-parse", "HEAD"));
+                  reply =
+                    scans.length === 1
+                      ? [
+                          {
+                            goal: "G001",
+                            title: "吞吐量不足",
+                            problem: "目标 1000",
+                            evidence: "实测 600",
+                          },
+                        ]
+                      : [];
+                  break;
+                case "schedulers":
+                  reply = {
+                    publish: ++scheduled === 1,
+                    reason: "审核",
+                    consumer: "general",
+                    verifiers: ["general"],
+                  };
+                  break;
+                case "consumers":
+                  if (prompt.includes("仅分析")) {
+                    reply = {
+                      plans: ["批处理", "增大缓存"],
+                      evidence: "可复现",
+                    };
+                    break;
+                  }
+                  if (prompt.includes("本次方案：增大缓存")) {
+                    reply = { submitted: false, evidence: "增大缓存无效" };
+                    break;
+                  }
+                  writeFileSync(join(cwd, "rate"), "720");
+                  git(cwd, "commit", "-am", "batch");
+                  reply = { submitted: true, evidence: "自测 720" };
+                  break;
+                case "verifiers":
+                  if (prompt.includes("独立验证候选")) {
+                    if (scenario === "improved")
+                      await service.control(
+                        { action: "pause", projectRootPath: root },
+                        paseo
+                      );
+                    checked = git(cwd, "rev-parse", "HEAD");
+                    reply = {
+                      improved: scenario !== "no gain",
+                      constraintsPassed: true,
+                      evidence: "独立测量",
+                    };
+                  } else
+                    reply = {
+                      remaining: "继续排查等待时间",
+                      evidence: "仍未解决",
+                    };
+                  break;
+              }
+              return { status: "idle", lastMessage: JSON.stringify(reply) };
+            },
+          }),
+        },
+      } as unknown as ServerPaseoApi;
+      const status = () =>
+        service.control({ action: "status", projectRootPath: root }, paseo);
+      try {
+        git(root, "init", "-b", "main");
+        git(root, "config", "user.name", "Test");
+        git(root, "config", "user.email", "test@example.com");
+        writeFileSync(join(root, "rate"), "600");
+        git(root, "add", "rate");
+        git(root, "commit", "-m", "base");
+        git(root, "branch", "evolution");
+        const initial = git(root, "rev-parse", "main");
+        await service.control(
+          {
+            action: "start",
+            branch: "evolution",
+            goals: "## G001 [P1] 吞吐量 1000",
+            projectRootPath: root,
+            testCommand:
+              scenario === "failed tests"
+                ? 'node -e "process.exit(1)"'
+                : "node -e \"if(require('fs').readFileSync('rate','utf8')!=='720') process.exit(1)\"",
+          },
+          paseo
+        );
+        if (scenario === "improved") {
+          await vi.waitFor(
+            async () => {
+              expect((await status()).running).toBe(false);
+              expect(checked).not.toBe("");
+            },
+            { timeout: 5000 }
+          );
+          expect(git(root, "rev-parse", "evolution")).toBe(initial);
+          await service.control(
+            { action: "resume", projectRootPath: root },
+            paseo
+          );
+        }
+        await vi.waitFor(
+          async () => {
+            const state = await status();
+            if (state.error) throw new Error(state.error);
+            expect(state.issues).toHaveLength(2);
+            expect(scheduled).toBe(2);
+            expect(state.activity).toEqual([]);
+          },
+          { timeout: 10000 }
+        );
+        const { issues } = await status();
+        const parent = issues.find((i) => i.closed)!;
+        const child = issues.find((i) => !i.closed)!;
+        expect(child.markdown).toContain(parent.id);
+        expect(child.markdown).toContain("增大缓存无效");
+        expect(child.markdown).toContain("独立测量");
+        expect(child.priority).toBe(1);
+        for (const [, file] of child.markdown.matchAll(
+          /\]\(\.\.\/evidence\/([^)]*)\)/g
+        ))
+          expect(
+            readFileSync(join(root, ".rsi/evidence", file), "utf8").length
+          ).toBeGreaterThan(0);
+        expect(git(root, "rev-parse", "evolution")).toBe(
+          scenario === "improved" ? checked : initial
+        );
+        expect(scans).toEqual(
+          scenario === "improved" ? [initial, checked] : [initial]
+        );
+        expect(git(root, "rev-parse", "main")).toBe(initial);
+        await service.control(
+          {
+            action: "save",
+            goals: "## G002 [P0] 新目标",
+            projectRootPath: root,
+          },
+          paseo
+        );
+        expect((await status()).issues).toEqual(issues);
+      } finally {
+        service.stop();
+        rmSync(root, { force: true, recursive: true });
+      }
+    }
+  );
+});

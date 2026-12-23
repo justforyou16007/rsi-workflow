@@ -1,6 +1,8 @@
+import { EvolutionService } from "./server/evolution/service.js";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { ServerPaseoApi } from "./server/paseo-types.js";
 import {
+  controlEvolution,
   getProjectInstallStatus,
   getWikiCardDetail,
   getWikiConceptDetail,
@@ -136,6 +138,12 @@ export default function contribute(server: PluginServerContext) {
     return { projects };
   });
 
+  const evolution = new EvolutionService(getSettings);
+  server.handle(controlEvolution, (input, ctx) => {
+    latestPaseoApi = ctx.paseo;
+    return evolution.control(input, ctx.paseo);
+  });
+
   // Workflow orchestration RPCs
   server.handle(launchWorkflow, async (input, ctx) => {
     latestPaseoApi = ctx.paseo;
@@ -225,6 +233,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   return async () => {
+    evolution.stop();
     stopPeriodicScheduler();
     unsubSettings();
     unsubLifecycle();

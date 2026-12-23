@@ -17,6 +17,7 @@ import {
   refreshWorkflowTask,
   updateWorkflowStatus,
 } from "../../shared/rpc.js";
+import { EvolutionControls } from "./EvolutionControls.js";
 import { rsiSettings } from "../../shared/settings.js";
 import type { ProjectInstallStatus, WorkflowRun } from "../../shared/types.js";
 import {
@@ -334,7 +335,7 @@ export function RsiWorkspacePanel({
     >
       <RsiSectionTitle
         theme={theme}
-        title="RSI Workflow 控制台"
+        title="RSI 项目演进"
         subtitle={`${workspace.projectDisplayName} · ${workspace.projectRootPath}`}
         trailing={
           <RsiButton
@@ -348,29 +349,9 @@ export function RsiWorkspacePanel({
         }
       />
 
-      {/* Usage Guide Card */}
-      <RsiCard theme={theme}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-          <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "700" }}>
-            标准用法（主会话直接驱动，无需手填 task.md）
-          </Text>
-          <RsiBadge theme={theme} label="推荐流程" tone="accent" />
-        </View>
-        <View style={{ gap: 5 }}>
-          <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
-            1. 先点击下方「安装到当前项目」写入 `CLAUDE.md`（若之前已打开主会话，请新建一个主会话以加载最新 `CLAUDE.md` 与内置 `rsi-workflow` 工具）。
-          </Text>
-          <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
-            2. 直接在**项目主会话的聊天框**里和 AI 讨论、细化并反复修正「任务详情」与「如何验证的详情」。
-          </Text>
-          <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
-            3. 当你确认方案无误时，在聊天中回复「确认，启动 worker 和 verifier」，**主会话会自动调用 `rsi_launch_workflow`** 创建两个隔离 worktree 工作区并自动写入双方 `task.md` 与 `CLAUDE.md` 路径。
-          </Text>
-          <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
-            4. 后续如果在主会话里调整了需求或验收标准，确认后**主会话会自动调用 `rsi_refresh_task`** 同步刷新双侧 `task.md` 并通知双方重读；本面板会自动显示实时状态与会话跳转入口。
-          </Text>
-        </View>
-      </RsiCard>
+      <EvolutionControls key={workspace.projectRootPath} projectRootPath={workspace.projectRootPath} theme={theme} />
+
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>以下是旧版 worker / verifier 工作流，可继续查看及管理历史记录；新演进请使用上方控制。</Text>
 
       {/* Project CLAUDE.md install banner */}
       <RsiCard theme={theme}>
@@ -396,8 +377,8 @@ export function RsiWorkspacePanel({
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
               {installStatus?.installed
                 ? installStatus.hasBackup
-                  ? `已写入 RSI CLAUDE.md（原文件已备份至 ${installStatus.backupPath}）。新建主会话后即可在对话里自动启动 worker & verifier。`
-                  : "已写入 RSI CLAUDE.md。新建主会话后即可在对话里讨论需求并自动启动 worker & verifier。"
+                  ? `已写入 RSI CLAUDE.md（原文件已备份至 ${installStatus.backupPath}）。旧版工作流仍可查看。`
+                  : "已写入 RSI CLAUDE.md。旧版工作流仍可查看。"
                 : "点击安装将在备份原有 CLAUDE.md 后写入 RSI 元工作流、角色约束与红线规则。"}
             </Text>
           </View>
@@ -427,7 +408,7 @@ export function RsiWorkspacePanel({
             </Text>
             <RsiButton
               theme={theme}
-              label="手动新建"
+              label="旧版手动新建"
               icon="Plus"
               variant="secondary"
               onPress={() => {
@@ -581,7 +562,7 @@ export function RsiWorkspacePanel({
             <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600" }}>
               {selectedRun
                 ? `手动微调并刷新 task.md（可选兜底，当前 v${selectedRun.taskRevision}）`
-                : "手动填写并启动 Worker & Verifier（可选兜底）"}
+                : "旧版：手动填写并启动 Worker & Verifier"}
             </Text>
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
               平时直接和主会话对话自动触发即可；需要人工微调时再展开此处。

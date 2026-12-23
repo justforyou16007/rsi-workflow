@@ -4,7 +4,7 @@ import path from "node:path";
 import type { ProjectInstallStatus } from "../../shared/types.js";
 import {
   extractTaskPathFromClaudeMd,
-  renderRsiClaudeMd,
+  installGuide,
   RSI_CLAUDE_SIGNATURE,
   upsertTaskPathInClaudeMd,
 } from "../templates/claude-md.js";
@@ -125,7 +125,7 @@ export class ProjectInstaller {
         await copyFile(claudePath, backupPath);
       }
 
-      const content = renderRsiClaudeMd(null);
+      const content = installGuide(backupPath ? await readFile(backupPath, "utf8") : "");
       await atomicWriteFile(claudePath, content);
 
       const reg = await this.readRegistryUnlocked();

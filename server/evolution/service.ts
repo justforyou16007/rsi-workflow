@@ -1,0 +1,558 @@
+import { exec } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { realpath, readdir } from "node:fs/promises";
+import { join, isAbsolute, basename } from "node:path";
+import { tmpdir } from "node:os";
+import { promisify } from "node:util";
+import { z } from "zod";
+import type { ServerPaseoApi } from "../paseo-types.js";
+import type { RsiSettingsValues } from "../../shared/settings.js";
+import {
+  atomicWriteFile,
+  atomicWriteJson,
+  withAtomicLock,
+} from "../wiki/lock.js";
+import {
+  Actors,
+  conclusion,
+  finding,
+  loadRoles,
+  optional,
+  parseGoals,
+  route,
+  text,
+  verdict,
+} from "./actors.js";
+import * as git from "./git.js";
+
+interface Control {
+  projectRootPath: string;
+  action: "start" | "status" | "pause" | "resume" | "save" | "scan";
+  goals?: string;
+  branch?: string;
+  testCommand?: string;
+}
+const header = z.object({
+  id: z.string().regex(/^ISSUE-[a-f0-9-]+$/),
+  closed: z.boolean(),
+  title: text,
+  goal: text,
+  priority: z.number().int().min(0).max(3),
+  created: z.number(),
+  parent: z.string().optional(),
+});
+type Issue = z.infer<typeof header> & { markdown: string };
+const link = (file: string) => `[证据](../evidence/${basename(file)})`;
+const describe = (e: unknown) => (e instanceof Error ? e.message : String(e));
+async function list(dir: string) {
+  const folder = join(dir, "issues");
+  const files = await readdir(folder).catch((e) => {
+    if (e.code === "ENOENT") return [] as string[];
+    throw e;
+  });
+  return (
+    await Promise.all(
+      files
+        .filter((f) => /^ISSUE-[a-f0-9-]+\.md$/.test(f))
+        .map(async (file) => {
+          const body = await optional(join(folder, file));
+          const end = body.indexOf("\n");
+          const meta = header.parse(JSON.parse(body.slice(4, end - 3)));
+          if (meta.id + ".md" !== file)
+            throw new Error(`Issue 编号不符 ${file}`);
+          return { ...meta, markdown: body.slice(end + 1) };
+        })
+    )
+  ).sort((a, b) => a.priority - b.priority || a.created - b.created);
+}
+async function save(dir: string, { markdown, ...meta }: Issue) {
+  await atomicWriteFile(
+    join(dir, "issues", meta.id + ".md"),
+    `<!--${JSON.stringify(meta)}-->\n${markdown}`
+  );
+}
+function issue(
+  title: string,
+  goal: string,
+  priority: number,
+  body: string,
+  parent?: string
+): Issue {
+  const id = "ISSUE-" + randomUUID();
+  return {
+    id,
+    title,
+    goal,
+    priority,
+    parent,
+    closed: false,
+    created: Date.now(),
+    markdown: `# ${id} ${title}\n\n目标 ${goal} [P${priority}]\n\n${body}`,
+  };
+}
+
+// Only a confirmed panel action authorizes a command. Never execute configuration read from the checkout.
+export class EvolutionService {
+  private projects = new Map<string, Project>();
+  constructor(private settings: () => Promise<RsiSettingsValues>) {}
+  stop() {
+    for (const project of this.projects.values()) project.stop();
+  }
+  async control(input: Control, paseo: ServerPaseoApi) {
+    if (!isAbsolute(input.projectRootPath))
+      throw new Error("请指定项目绝对路径");
+    const root = await realpath(input.projectRootPath);
+    let project = this.projects.get(root);
+    if (!project) {
+      project = new Project(root, this.settings);
+      this.projects.set(root, project);
+    }
+    return project.control(input, paseo);
+  }
+}
+class Project {
+  readonly dir: string;
+  private branch = "";
+  private testCommand = "";
+  private running = false;
+  private disposed = false;
+  private scan = false;
+  private job?: Promise<void>;
+  private error?: string;
+  private activity = new Set<string>();
+  private wake?: () => void;
+  private actors!: Actors;
+  private skipped = new Set<string>();
+  constructor(
+    private root: string,
+    private settings: () => Promise<RsiSettingsValues>
+  ) {
+    this.dir = join(root, ".rsi");
+  }
+  stop() {
+    this.running = false;
+    this.disposed = true;
+    this.wake?.();
+  }
+  private async ready() {
+    while (!this.running && !this.disposed)
+      await new Promise<void>((resolve) => {
+        const prev = this.wake;
+        this.wake = () => {
+          prev?.();
+          resolve();
+        };
+      });
+    if (this.disposed) throw new Error("演进服务已停止");
+  }
+  private async runtime() {
+    await atomicWriteJson(join(this.dir, "runtime.json"), {
+      branch: this.branch,
+      testCommand: this.testCommand,
+      running: this.running,
+      activity: [...this.activity],
+      scan: this.scan,
+      error: this.error,
+    });
+  }
+  private kick(paseo: ServerPaseoApi) {
+    if (this.job) return;
+    this.job = withAtomicLock(
+      join(this.dir, "execution"),
+      async () => {
+        this.actors = new Actors(
+          paseo,
+          await this.settings(),
+          await loadRoles(this.dir),
+          this.dir,
+          () => this.ready()
+        );
+        await this.loop();
+      },
+      { timeoutMs: 1000 }
+    )
+      .catch((e) => {
+        this.error = describe(e);
+        this.running = false;
+      })
+      .finally(async () => {
+        await this.runtime().catch((e) => {
+          this.error = describe(e);
+          this.running = false;
+        });
+        this.job = undefined;
+        if (this.running && this.scan) this.kick(paseo);
+      });
+  }
+  async control(input: Control, paseo: ServerPaseoApi) {
+    const goalsFile = join(this.dir, "goals.md");
+    const action = input.action;
+    if (action !== "status")
+      await withAtomicLock(this.dir, async () => {
+        if (action === "pause") {
+          this.running = false;
+          await this.runtime();
+          return;
+        }
+        if (action === "save" || action === "start") {
+          parseGoals(input.goals ?? "");
+          if (action === "start") {
+            if (this.job || this.running)
+              throw new Error("已有任务，请恢复或等待本轮完成");
+            const branch = text.parse(input.branch);
+            const command = text.parse(input.testCommand);
+            await git.stable(this.root, branch);
+            await git.assertAvailable(this.root, branch);
+            this.branch = branch;
+            this.testCommand = command;
+          }
+          await atomicWriteFile(goalsFile, input.goals!);
+          if (action === "save") return;
+        }
+        if (!this.branch || !this.testCommand)
+          throw new Error(
+            "首次使用或插件重载后，请在面板重新确认分支及命令并启动"
+          );
+        if (action === "scan" && !this.running) throw new Error("请先恢复演进");
+        if (action !== "resume" || this.error) {
+          this.scan = true;
+          this.skipped.clear();
+        }
+        this.error = undefined;
+        this.running = true;
+        this.wake?.();
+        this.wake = undefined;
+        await this.runtime();
+        this.kick(paseo);
+      });
+    const last = !this.branch
+      ? JSON.parse((await optional(join(this.dir, "runtime.json"))) || "{}")
+      : {};
+    return {
+      branch: this.branch || String(last.branch ?? ""),
+      testCommand: this.testCommand || String(last.testCommand ?? ""),
+      goals: await optional(goalsFile),
+      running: this.running,
+      activity: [...this.activity],
+      issues: await list(this.dir),
+      error: this.error,
+    };
+  }
+  private head() {
+    return git.stable(this.root, this.branch);
+  }
+  private async tree<T>(
+    base: string,
+    label: string,
+    fn: (cwd: string) => Promise<T>,
+    branch?: string,
+    isolated = false
+  ) {
+    await this.ready();
+    const cwd = join(tmpdir(), `rsi-${randomUUID()}`);
+    const task = `${label} · ${cwd}`;
+    this.activity.add(task);
+    try {
+      await this.runtime();
+      if (isolated) await git.experiment(this.root, cwd, base);
+      else await git.checkout(this.root, cwd, base, branch);
+      try {
+        return await fn(cwd);
+      } finally {
+        await (isolated
+          ? git.cleanupExperiment(cwd, base)
+          : git.cleanup(this.root, cwd)
+        ).catch(() => {
+          this.activity.add(`保留待检查目录 ${cwd}`);
+        });
+      }
+    } finally {
+      this.activity.delete(task);
+    }
+  }
+  private async produce() {
+    const goals = await optional(join(this.dir, "goals.md"));
+    const priorities = parseGoals(goals);
+    const base = await this.head();
+    const history = (await list(this.dir))
+      .map((i) => `${i.id} ${i.closed ? "CLOSED" : "OPEN"} ${i.title}`)
+      .join("\n");
+    for (const name of Object.keys(this.actors.roles.producers))
+      await this.tree(
+        base,
+        `生产 ${name}`,
+        async (cwd) => {
+          const { value, file } = await this.actors.ask(
+            "producers",
+            name,
+            cwd,
+            `只针对稳定版本 ${base} 与目标的真实差距生产问题；只为收集证据开展实验，不修改分支。引用目标原文、实测差距、复现方法，不将假设当事实。不要重复已有问题，无发现返回 []。\n${goals}\n已有：${history}`,
+            z.array(finding),
+            '[{"goal":"G001","title":"问题标题","problem":"目标原文、差距及验证方式","evidence":"报告"}]'
+          );
+          await git.assertTested(cwd, base);
+          for (const item of value) {
+            const p = priorities.get(item.goal);
+            if (p === undefined) throw new Error(`目标不存在：${item.goal}`);
+            if (
+              (await list(this.dir)).some(
+                (i) =>
+                  !i.closed && i.goal === item.goal && i.title === item.title
+              )
+            )
+              continue;
+            await save(
+              this.dir,
+              issue(
+                item.title,
+                item.goal,
+                p,
+                `稳定版本 ${base}\n\n## 生产依据\n${goals}\n\n${
+                  item.problem
+                }\n\n${item.evidence} ${link(file)}\n\n## 本轮尝试\n`
+              )
+            );
+          }
+        },
+        undefined,
+        true
+      );
+  }
+  private async loop() {
+    while (true) {
+      await this.ready();
+      await this.runtime();
+      if (this.scan) {
+        this.scan = false;
+        await this.produce();
+      }
+      const all = await list(this.dir);
+      // Recover a crash after writing a follow-up but before closing its parent.
+      for (const child of all) {
+        const parent =
+          child.parent && all.find((i) => i.id === child.parent && !i.closed);
+        if (parent) {
+          parent.closed = true;
+          parent.markdown += `\n\n派生：[${child.id}](${child.id}.md)`;
+          await save(this.dir, parent);
+        }
+      }
+      const pending = all.filter((i) => !i.closed && !this.skipped.has(i.id));
+      if (!pending.length) {
+        if (this.scan) continue;
+        await this.runtime();
+        return;
+      }
+      const occupied = new Set<string>();
+      const batch = [];
+      for (const item of pending) {
+        const base = await this.head();
+        const roles = this.actors.roles;
+        const schedulers = Object.keys(roles.schedulers);
+        const decision = await this.tree(base, `调度 ${item.id}`, (cwd) =>
+          this.actors.ask(
+            "schedulers",
+            schedulers[item.created % schedulers.length],
+            cwd,
+            `核查证据和目标关联，去重、分类。若无新的可行方向、没有证据或重复则不发布，保留 OPEN；否则选一个消费者和至少一个验证者（使用文件名不含扩展名）。消费者 ${JSON.stringify(
+              roles.consumers
+            )}，验证者 ${JSON.stringify(roles.verifiers)}。已知问题：${all
+              .map((i) => i.id + " " + i.title)
+              .join("\n")}\n${item.markdown}`,
+            route,
+            '{"publish":true,"reason":"判断依据","consumer":"general","verifiers":["general"]}'
+          )
+        );
+        const { publish, reason, consumer, verifiers } = decision.value;
+        if (!publish) {
+          item.markdown += `\n\n暂不派发：${reason} ${link(decision.file)}`;
+          await save(this.dir, item);
+          this.skipped.add(item.id);
+          continue;
+        }
+        if (
+          !roles.consumers[consumer] ||
+          !verifiers.length ||
+          verifiers.some((v) => !roles.verifiers[v])
+        )
+          throw new Error("调度者选择的角色未配置");
+        if (occupied.has(consumer)) continue;
+        occupied.add(consumer);
+        batch.push({
+          item,
+          consumer,
+          verifiers: [...new Set(verifiers)],
+          base,
+        });
+        if (occupied.size === Object.keys(roles.consumers).length) break;
+      }
+      // One owner per domain; only the integration step can move the stable ref.
+      const results = await Promise.allSettled(
+        batch.map(({ item, consumer, base }) =>
+          this.prepare(item, consumer, base)
+        )
+      );
+      for (const [index, result] of results.entries()) {
+        if (result.status === "rejected") throw result.reason;
+        const { item, verifiers } = batch[index];
+        for (const tip of result.value)
+          await this.integrate(item, tip, verifiers);
+        await this.close(item, verifiers[0]);
+      }
+    }
+  }
+  private async prepare(item: Issue, name: string, base: string) {
+    const plans = await this.tree(base, `分析 ${item.id}`, (cwd) =>
+      this.actors.ask(
+        "consumers",
+        name,
+        cwd,
+        `在 ${base} 复现问题，阅读历史和 Wiki。给出一至三个不同的具体方案，不再存在或没有新思路则返回空列表；本轮仅分析。\n${item.markdown}`,
+        z.object({ plans: z.array(text).max(3), evidence: text }),
+        '{"plans":["方案"],"evidence":"复现报告"}'
+      )
+    );
+    item.markdown += `\n\n## ${name} 复核 ${base}\n${
+      plans.value.evidence
+    } ${link(plans.file)}`;
+    await save(this.dir, item);
+    const tips: string[] = [];
+    for (const plan of plans.value.plans) {
+      const branch = `rsi/${item.id}/${randomUUID()}`;
+      await this.tree(
+        base,
+        `实施 ${item.id} ${name}`,
+        async (cwd) => {
+          const report = await this.actors.ask(
+            "consumers",
+            name,
+            cwd,
+            `仅在分支 ${branch} 实现并自测以下方案，成功须 git commit 并保持干净，不允许修改其他分支。不能完成时记录失败依据。\n${item.markdown}\n本次方案：${plan}`,
+            z.object({ submitted: z.boolean(), evidence: text }),
+            '{"submitted":true,"evidence":"动作和自测结果"}'
+          );
+          const tip = report.value.submitted
+            ? await git.delivery(cwd, base, branch)
+            : null;
+          if (tip && tip !== base) tips.push(tip);
+          item.markdown += `\n\n### ${plan} · ${branch}\n${
+            report.value.evidence
+          } ${link(report.file)}\n交付：${
+            tip && tip !== base ? tip : "未交付，未产生稳定增益"
+          }`;
+          await save(this.dir, item);
+        },
+        branch
+      );
+    }
+    return tips;
+  }
+  private async integrate(item: Issue, tip: string, names: string[]) {
+    const base = await this.head();
+    let next: string;
+    try {
+      next = await git.candidate(this.root, base, tip);
+    } catch (e) {
+      item.markdown += `\n\n${tip} 未合入：${describe(e)}`;
+      await save(this.dir, item);
+      return;
+    }
+    if (next === base) return;
+    for (const name of names) {
+      const check = await this.tree(
+        next,
+        `独立验证 ${name} ${item.id}`,
+        async (cwd) => {
+          const report = await this.actors.ask(
+            "verifiers",
+            name,
+            cwd,
+            `独立验证候选 ${next} 相比最新稳定 ${base} 是否实际提升。对照实测，排除噪声；无需最终达标。不得违反硬约束或牺牲更高优先级目标；未明确允许的权衡不通过。\n${item.markdown}`,
+            verdict,
+            '{"improved":true,"constraintsPassed":true,"evidence":"对照报告"}'
+          );
+          await git.assertTested(cwd, next);
+          return report;
+        }
+      );
+      const ok = check.value.improved && check.value.constraintsPassed;
+      item.markdown += `\n\n${name} 验证 ${tip} → ${next} 对比 ${base}：${
+        ok ? "有效" : "无效或违反约束"
+      } ${check.value.evidence} ${link(check.file)}`;
+      await save(this.dir, item);
+      if (!ok) return;
+    }
+    const passed = await this.tree(next, `集成 ${item.id}`, async (cwd) => {
+      const file = join(this.dir, "evidence", `${randomUUID()}.log`);
+      let output: string;
+      let ok = true;
+      try {
+        const result = await promisify(exec)(this.testCommand, {
+          cwd,
+          timeout: 3600000,
+          maxBuffer: 16777216,
+        });
+        output = result.stdout + "\n" + result.stderr;
+        await git.assertTested(cwd, next);
+      } catch (e) {
+        ok = false;
+        output =
+          describe(e) + "\n" + String((e as { stdout?: string }).stdout ?? "");
+      }
+      await atomicWriteFile(file, `${next}\n${this.testCommand}\n${output}`);
+      item.markdown += `\n\n集成 ${next} ${ok ? "通过" : "失败，未合入"} ${link(
+        file
+      )}`;
+      await save(this.dir, item);
+      return ok;
+    });
+    if (!passed) return;
+    await this.ready();
+    await withAtomicLock(this.dir, async () => {
+      if (!this.running || this.disposed) throw new Error("已暂停合入");
+      await git.promote(this.root, this.branch, base, next);
+      this.scan = true;
+      this.skipped.clear();
+      item.markdown += `\n\n已合入 ${this.branch}：${base} → ${next}`;
+      await save(this.dir, item);
+    });
+  }
+  private async close(item: Issue, name: string) {
+    const base = await this.head();
+    const report = await this.tree(base, `总结 ${item.id}`, (cwd) =>
+      this.actors.ask(
+        "verifiers",
+        name,
+        cwd,
+        `根据当前稳定版本 ${base} 判断该问题是否完全解决，不是要求最终用户目标达标。未完全解决（包括所有方案失败）必须写明剩余问题；只有确认问题消失可返回空 remaining。总结每个动作、有效及无效结果、证据。可复用经验通过项目 subagent 使用 llm-wiki 的 wiki_begin_ingest → wiki_commit_ingest 归档（authorRole verifier）。\n${item.markdown}`,
+        conclusion,
+        '{"remaining":"剩余问题或空字符串","evidence":"结论及依据"}'
+      )
+    );
+    item.markdown += `\n\n## 结论 ${base}\n${report.value.evidence} ${link(
+      report.file
+    )}`;
+    if (report.value.remaining.trim()) {
+      const context = item.markdown
+        .split("\n\n## 上轮动作")[0]
+        .split("\n\n## 本轮尝试")[0];
+      const history = item.markdown.split("\n\n## 本轮尝试\n").pop()!;
+      const child = issue(
+        report.value.remaining.split("\n")[0],
+        item.goal,
+        item.priority,
+        `来源：[${item.id}](${item.id}.md) · 稳定版本 ${base}\n\n剩余问题：${
+          report.value.remaining
+        }\n\n${context.slice(
+          context.indexOf("## 生产依据")
+        )}\n\n## 上轮动作、有效与无效结果及证据\n${history}\n\n## 本轮尝试\n`,
+        item.id
+      );
+      await save(this.dir, child);
+      item.markdown += `\n\n派生：[${child.id}](${child.id}.md)`;
+      if (item.parent && !this.scan) this.skipped.add(child.id);
+    }
+    item.closed = true;
+    await save(this.dir, item);
+  }
+}

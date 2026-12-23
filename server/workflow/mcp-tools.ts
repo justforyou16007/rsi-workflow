@@ -188,7 +188,7 @@ export function buildWorkflowMcpTools(
     {
       name: "rsi_launch_workflow",
       description:
-        "【仅限主会话在用户明确确认任务详情与验证目标后调用】自动在 Paseo 中用 git worktree 创建隔离的 worker 与 verifier 工作区和命名会话，写入双侧 task.md 与 CLAUDE.md 任务路径，并启动双方开始协作。",
+        "【仅用于明确选择旧版单任务的主会话；项目演进由用户在 RSI 面板启动】自动在 Paseo 中用 git worktree 创建隔离的 worker 与 verifier 工作区和命名会话，写入双侧 task.md 与 CLAUDE.md 任务路径，并启动双方开始协作。",
       inputSchema: {
         type: "object",
         properties: {
@@ -385,7 +385,7 @@ export async function handleWorkflowMcpRpcMessage(
         },
         serverInfo: {
           name: "rsi-workflow",
-          version: "0.0.10",
+          version: "0.1.0",
         },
       },
     };

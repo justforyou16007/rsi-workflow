@@ -12,6 +12,7 @@ function isInternalWikiAgent(title: string | null | undefined): boolean {
 function isNonMainRoleTitle(title: string | null | undefined): boolean {
   const normalized = (title ?? "").trim().toLowerCase();
   return (
+    normalized.startsWith("rsi:") ||
     normalized === "worker" ||
     normalized === "verifier" ||
     INTERNAL_WIKI_AGENT_TITLES.has(normalized)

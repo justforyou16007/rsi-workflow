@@ -1,9 +1,9 @@
 {
   "name": "rsi-workflow",
-  "version": "0.0.10",
+  "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Paseo plugin for RSI Workflow (Main <-> Worker <-> Verifier) with a shared atomic LLM Wiki MCP server",
+  "description": "Paseo plugin for RSI Workflow (Goal-driven project evolution) with a shared atomic LLM Wiki MCP server",
   "files": [
     "paseo-plugin.json",
     "index.client.tsx",

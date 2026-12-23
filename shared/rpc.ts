@@ -37,6 +37,32 @@ export const listInstalledProjects = defineRpc({
   }),
 });
 
+export const controlEvolution = defineRpc({
+  name: "evolution.control",
+  input: z.object({
+    projectRootPath: z.string(),
+    action: z.enum(["status", "start", "pause", "resume", "save", "scan"]),
+    branch: z.string().optional(),
+    goals: z.string().optional(),
+    testCommand: z.string().optional(),
+  }),
+  output: z.object({
+    branch: z.string(),
+    goals: z.string(),
+    testCommand: z.string(),
+    running: z.boolean(),
+    activity: z.array(z.string()),
+    issues: z.array(z.object({
+      id: z.string(),
+      title: z.string(),
+      priority: z.number(),
+      closed: z.boolean(),
+      markdown: z.string(),
+    })),
+    error: z.string().optional(),
+  }),
+});
+
 export const launchWorkflow = defineRpc({
   name: "workflow.launch",
   input: z.object({
