@@ -401,7 +401,7 @@ export async function handleWikiMcpRpcMessage(
         },
         serverInfo: {
           name: "llm-wiki",
-          version: "0.1.0",
+          version: "0.1.1",
         },
       },
     };
