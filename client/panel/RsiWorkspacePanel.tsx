@@ -1,3 +1,4 @@
+import {RoleCards} from "./RoleCards.js";
 import {
   type PluginWorkspacePanelProps,
   useRpc,
@@ -13,6 +14,7 @@ import { RsiButton } from "../components/common.js";
 export function RsiWorkspacePanel({
   theme,
   workspaceId,
+  navigation,
 }: PluginWorkspacePanelProps) {
   const root = useWorkspace(workspaceId, (w) => w.projectRootPath);
   const inspect = useRpc(getProjectInstallStatus),
@@ -60,6 +62,7 @@ export function RsiWorkspacePanel({
           }
         }}
       />
+      <RoleCards key={"roles:"+root} root={root} theme={theme} navigation={navigation}/>
       <EvolutionControls key={root} projectRootPath={root} theme={theme} />
     </ScrollView>
   );

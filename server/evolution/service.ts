@@ -1,7 +1,9 @@
+import { list, save, issue, link, type Issue } from "./issues.js";
+import { requestRole } from "./reviews.js";
 import { exec } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { realpath, readdir } from "node:fs/promises";
-import { join, isAbsolute, basename } from "node:path";
+import { realpath } from "node:fs/promises";
+import { join, isAbsolute } from "node:path";
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
 import { z } from "zod";
@@ -17,6 +19,7 @@ import {
   conclusion,
   finding,
   loadRoles,
+  roleNeed,
   optional,
   parseGoals,
   route,
@@ -32,64 +35,7 @@ interface Control {
   branch?: string;
   testCommand?: string;
 }
-const header = z.object({
-  id: z.string().regex(/^ISSUE-[a-f0-9-]+$/),
-  closed: z.boolean(),
-  title: text,
-  goal: text,
-  priority: z.number().int().min(0).max(3),
-  created: z.number(),
-  parent: z.string().optional(),
-});
-type Issue = z.infer<typeof header> & { markdown: string };
-const link = (file: string) => `[证据](../evidence/${basename(file)})`;
 const describe = (e: unknown) => (e instanceof Error ? e.message : String(e));
-async function list(dir: string) {
-  const folder = join(dir, "issues");
-  const files = await readdir(folder).catch((e) => {
-    if (e.code === "ENOENT") return [] as string[];
-    throw e;
-  });
-  return (
-    await Promise.all(
-      files
-        .filter((f) => /^ISSUE-[a-f0-9-]+\.md$/.test(f))
-        .map(async (file) => {
-          const body = await optional(join(folder, file));
-          const end = body.indexOf("\n");
-          const meta = header.parse(JSON.parse(body.slice(4, end - 3)));
-          if (meta.id + ".md" !== file)
-            throw new Error(`Issue 编号不符 ${file}`);
-          return { ...meta, markdown: body.slice(end + 1) };
-        })
-    )
-  ).sort((a, b) => a.priority - b.priority || a.created - b.created);
-}
-async function save(dir: string, { markdown, ...meta }: Issue) {
-  await atomicWriteFile(
-    join(dir, "issues", meta.id + ".md"),
-    `<!--${JSON.stringify(meta)}-->\n${markdown}`
-  );
-}
-function issue(
-  title: string,
-  goal: string,
-  priority: number,
-  body: string,
-  parent?: string
-): Issue {
-  const id = "ISSUE-" + randomUUID();
-  return {
-    id,
-    title,
-    goal,
-    priority,
-    parent,
-    closed: false,
-    created: Date.now(),
-    markdown: `# ${id} ${title}\n\n目标 ${goal} [P${priority}]\n\n${body}`,
-  };
-}
 
 // A project file proposes the command; only a matching panel confirmation authorizes it.
 async function configuration(dir: string) {
@@ -259,7 +205,7 @@ class Project {
       resumable: !this.running && !!this.job,
       running: this.running,
       activity: [...this.activity],
-      issues: await list(this.dir),
+      issues: (await list(this.dir)).filter((i) => !i.review),
       error: this.error,
     };
   }
@@ -300,6 +246,7 @@ class Project {
     const priorities = parseGoals(goals);
     const base = await this.head();
     const history = (await list(this.dir))
+      .filter((i) => !i.review)
       .map((i) => `${i.id} ${i.closed ? "CLOSED" : "OPEN"} ${i.title}`)
       .join("\n");
     for (const name of Object.keys(this.actors.roles.producers))
@@ -326,17 +273,16 @@ class Project {
               )
             )
               continue;
-            await save(
-              this.dir,
-              issue(
-                item.title,
-                item.goal,
-                p,
-                `稳定版本 ${base}\n\n## 生产依据\n${goals}\n\n${
-                  item.problem
-                }\n\n${item.evidence} ${link(file)}\n\n## 本轮尝试\n`
-              )
+            const source = issue(
+              item.title,
+              item.goal,
+              p,
+              `稳定版本 ${base}\n\n## 生产依据\n${goals}\n\n${
+                item.problem
+              }\n\n${item.evidence} ${link(file)}\n\n## 本轮尝试\n`
             );
+            await save(this.dir, source);
+            await requestRole(this.dir, source, item, file);
           }
         },
         undefined,
@@ -346,12 +292,19 @@ class Project {
   private async loop() {
     while (true) {
       await this.ready();
+      this.actors.roles = await loadRoles(this.dir);
       await this.runtime();
       if (this.scan) {
         this.scan = false;
         await this.produce();
       }
-      const all = await list(this.dir);
+      const records = await list(this.dir);
+      const blocked = new Set(
+        records
+          .filter((i) => i.review && !i.closed)
+          .flatMap((i) => i.review!.sources)
+      );
+      const all = records.filter((i) => !i.review);
       // Recover a crash after writing a follow-up but before closing its parent.
       for (const child of all) {
         const parent =
@@ -362,7 +315,9 @@ class Project {
           await save(this.dir, parent);
         }
       }
-      const pending = all.filter((i) => !i.closed && !this.skipped.has(i.id));
+      const pending = all.filter(
+        (i) => !i.closed && !blocked.has(i.id) && !this.skipped.has(i.id)
+      );
       if (!pending.length) {
         if (this.scan) continue;
         await this.runtime();
@@ -389,7 +344,13 @@ class Project {
           )
         );
         const { publish, reason, consumer, verifiers } = decision.value;
-        if (!publish) {
+        const missing = await requestRole(
+          this.dir,
+          item,
+          decision.value,
+          decision.file
+        );
+        if (!publish || missing) {
           item.markdown += `\n\n暂不派发：${reason} ${link(decision.file)}`;
           await save(this.dir, item);
           this.skipped.add(item.id);
@@ -399,8 +360,14 @@ class Project {
           !roles.consumers[consumer] ||
           !verifiers.length ||
           verifiers.some((v) => !roles.verifiers[v])
-        )
-          throw new Error("调度者选择的角色未配置");
+        ) {
+          this.skipped.add(item.id);
+          item.markdown += `\n\n调度未匹配到有效角色，未派发。${link(
+            decision.file
+          )}`;
+          await save(this.dir, item);
+          continue;
+        }
         if (occupied.has(consumer)) continue;
         occupied.add(consumer);
         batch.push({
@@ -420,8 +387,21 @@ class Project {
       for (const [index, result] of results.entries()) {
         if (result.status === "rejected") throw result.reason;
         const { item, verifiers } = batch[index];
-        for (const tip of result.value)
+        for (const tip of result.value) {
+          if (
+            (await list(this.dir)).some(
+              (i) => !i.closed && i.review?.sources.includes(item.id)
+            )
+          )
+            break;
           await this.integrate(item, tip, verifiers);
+        }
+        if (
+          (await list(this.dir)).some(
+            (i) => !i.closed && i.review?.sources.includes(item.id)
+          )
+        )
+          continue;
         await this.close(item, verifiers[0]);
       }
     }
@@ -433,7 +413,11 @@ class Project {
         name,
         cwd,
         `在 ${base} 复现问题，阅读历史和 Wiki。给出一至三个不同的具体方案，不再存在或没有新思路则返回空列表；本轮仅分析。\n${item.markdown}`,
-        z.object({ plans: z.array(text).max(3), evidence: text }),
+        z.object({
+          roleNeed: roleNeed.optional(),
+          plans: z.array(text).max(3),
+          evidence: text,
+        }),
         '{"plans":["方案"],"evidence":"复现报告"}'
       )
     );
@@ -442,6 +426,7 @@ class Project {
     } ${link(plans.file)}`;
     await save(this.dir, item);
     const tips: string[] = [];
+    if (await requestRole(this.dir, item, plans.value, plans.file)) return tips;
     for (const plan of plans.value.plans) {
       const branch = `rsi/${item.id}/${randomUUID()}`;
       await this.tree(
@@ -453,12 +438,23 @@ class Project {
             name,
             cwd,
             `仅在分支 ${branch} 实现并自测以下方案，成功须 git commit 并保持干净，不允许修改其他分支。不能完成时记录失败依据。\n${item.markdown}\n本次方案：${plan}`,
-            z.object({ submitted: z.boolean(), evidence: text }),
+            z.object({
+              roleNeed: roleNeed.optional(),
+              submitted: z.boolean(),
+              evidence: text,
+            }),
             '{"submitted":true,"evidence":"动作和自测结果"}'
           );
-          const tip = report.value.submitted
-            ? await git.delivery(cwd, base, branch)
-            : null;
+          const missing = await requestRole(
+            this.dir,
+            item,
+            report.value,
+            report.file
+          );
+          const tip =
+            !missing && report.value.submitted
+              ? await git.delivery(cwd, base, branch)
+              : null;
           if (tip && tip !== base) tips.push(tip);
           item.markdown += `\n\n### ${plan} · ${branch}\n${
             report.value.evidence
@@ -500,7 +496,14 @@ class Project {
           return report;
         }
       );
-      const ok = check.value.improved && check.value.constraintsPassed;
+      const missing = await requestRole(
+        this.dir,
+        item,
+        check.value,
+        check.file
+      );
+      const ok =
+        !missing && check.value.improved && check.value.constraintsPassed;
       item.markdown += `\n\n${name} 验证 ${tip} → ${next} 对比 ${base}：${
         ok ? "有效" : "无效或违反约束"
       } ${check.value.evidence} ${link(check.file)}`;
@@ -554,6 +557,10 @@ class Project {
         '{"remaining":"剩余问题或空字符串","evidence":"结论及依据"}'
       )
     );
+    if (await requestRole(this.dir, item, report.value, report.file)) {
+      this.skipped.add(item.id);
+      return;
+    }
     item.markdown += `\n\n## 结论 ${base}\n${report.value.evidence} ${link(
       report.file
     )}`;

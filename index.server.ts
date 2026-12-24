@@ -1,8 +1,10 @@
+import {RoleReviews} from "./server/evolution/reviews.js";
 import { EvolutionService } from "./server/evolution/service.js";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { ServerPaseoApi } from "./server/paseo-types.js";
 import {
   controlEvolution,
+  reviewRole,
   getProjectInstallStatus,
   getWikiCardDetail,
   getWikiConceptDetail,
@@ -125,6 +127,8 @@ export default function contribute(server: PluginServerContext) {
     return { projects };
   });
 
+  const reviews = new RoleReviews();
+  server.handle(reviewRole, async (input,ctx)=>reviews.handle(input,ctx.paseo,(await getSettings()).evolutionProviderOverride));
   const evolution = new EvolutionService(getSettings);
   server.handle(controlEvolution, (input, ctx) => {
     latestPaseoApi = ctx.paseo;

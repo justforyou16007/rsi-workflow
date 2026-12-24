@@ -1,3 +1,4 @@
+import { list } from "../server/evolution/issues.js";
 import { execFileSync } from "node:child_process";
 import {
   mkdirSync,
@@ -26,7 +27,7 @@ describe("项目演进", () => {
     expect(() => parseGoals("## G001 [P9] 无效")).toThrow();
     expect(() => parseGoals("## G001 [P0] 一\n## G001 [P2] 二")).toThrow();
   });
-  it.each(["improved", "failed tests", "no gain"] as const)(
+  it.each(["improved", "failed tests", "no gain", "missing role"] as const)(
     "runs a real git cycle: %s",
     async (scenario) => {
       const root = mkdtempSync(join(tmpdir(), "evolution-test-"));
@@ -104,6 +105,16 @@ describe("项目演进", () => {
                       improved: scenario !== "no gain",
                       constraintsPassed: true,
                       evidence: "独立测量",
+                      roleNeed:
+                        scenario === "missing role"
+                          ? {
+                              family: "verifiers",
+                              name: "stats",
+                              reason: "缺少统计分析",
+                              evidence: "结果波动",
+                              proposal: "复测显著性",
+                            }
+                          : undefined,
                     };
                   } else
                     reply = {
@@ -163,6 +174,25 @@ describe("项目演进", () => {
           },
           paseo
         );
+        if (scenario === "missing role") {
+          await vi.waitFor(
+            async () => {
+              const state = await status();
+              expect(state.error).toBeUndefined();
+              expect(state.activity).toEqual([]);
+              expect(state.issues).toHaveLength(1);
+              expect(state.issues[0].closed).toBe(false);
+              expect(
+                (await list(join(root, ".rsi"))).find((i) => i.review)?.review
+                  ?.sources
+              ).toEqual([state.issues[0].id]);
+            },
+            { timeout: 10000 }
+          );
+          expect(git(root, "rev-parse", "evolution")).toBe(initial);
+          expect(scheduled).toBe(1);
+          return;
+        }
         if (scenario === "improved") {
           await vi.waitFor(
             async () => {

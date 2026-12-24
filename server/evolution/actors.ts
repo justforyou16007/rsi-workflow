@@ -43,24 +43,38 @@ export async function loadRoles(dir: string) {
   return result;
 }
 export const text = z.string().trim().min(1);
+export const roleNeed = z.object({
+  family: z.enum(["producers", "schedulers", "consumers", "verifiers"]),
+  name: z.string().regex(/^[a-z][a-z0-9-]{0,63}$/),
+  reason: text,
+  evidence: text,
+  proposal: text,
+});
 export const finding = z.object({
+  roleNeed: roleNeed.optional(),
   goal: text,
   title: text,
   problem: text,
   evidence: text,
 });
 export const route = z.object({
+  roleNeed: roleNeed.optional(),
   publish: z.boolean(),
   reason: text,
   consumer: z.string(),
   verifiers: z.array(text),
 });
 export const verdict = z.object({
+  roleNeed: roleNeed.optional(),
   improved: z.boolean(),
   constraintsPassed: z.boolean(),
   evidence: text,
 });
-export const conclusion = z.object({ remaining: z.string(), evidence: text });
+export const conclusion = z.object({
+  roleNeed: roleNeed.optional(),
+  remaining: z.string(),
+  evidence: text,
+});
 export function parseGoals(goals: string) {
   const map = new Map<string, number>();
   for (const line of goals.split(/\r?\n/)) {
@@ -85,7 +99,7 @@ export class Actors {
   constructor(
     private paseo: ServerPaseoApi,
     private settings: RsiSettingsValues,
-    readonly roles: Roles,
+    public roles: Roles,
     private dir: string,
     private check: () => Promise<void>
   ) {}
@@ -134,7 +148,9 @@ export class Actors {
       `持久证据位于 ${join(this.dir, "evidence")}，Issue 位于 ${join(
         this.dir,
         "issues"
-      )}，可以只读查证。\n${prompt}\n最终仅返回合法 JSON，格式：${format}。evidence 是非空的实际证据报告文本（含复现命令、环境、观测和结果，不要只给临时路径），插件自动归档。`,
+      )}，可以只读查证。\n${prompt}\n仅当确有专业职责缺口且已有角色、Wiki 或 Skill 不能解决时，在对应输出对象中附加 roleNeed: {"family":"verifiers","name":"statistics","reason":"现有分工与技能为何不足","evidence":"实测依据","proposal":"建议通用职责"}，family 限 producers/schedulers/consumers/verifiers，name 使用小写英文及连字符。缺少必要角色时调度者返回 publish:false，消费者停止交付，验证者不得放行。不得自行修改角色。现有分工：${JSON.stringify(
+        this.roles
+      )}。\n最终仅返回合法 JSON，格式：${format}。evidence 是非空的实际证据报告文本（含复现命令、环境、观测和结果，不要只给临时路径），插件自动归档。`,
       { timeoutMs: 3600000 }
     );
     if (result.status !== "idle")

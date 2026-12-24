@@ -53,13 +53,15 @@ export const controlEvolution = defineRpc({
     resumable: z.boolean(),
     configError: z.string().optional(),
     activity: z.array(z.string()),
-    issues: z.array(z.object({
-      id: z.string(),
-      title: z.string(),
-      priority: z.number(),
-      closed: z.boolean(),
-      markdown: z.string(),
-    })),
+    issues: z.array(
+      z.object({
+        id: z.string(),
+        title: z.string(),
+        priority: z.number(),
+        closed: z.boolean(),
+        markdown: z.string(),
+      })
+    ),
     error: z.string().optional(),
   }),
 });
@@ -99,7 +101,7 @@ export const getWikiCardDetail = defineRpc({
         title: z.string(),
         relPath: z.string(),
         markdown: z.string(),
-      }),
+      })
     ),
     incomingRelations: z.array(
       z.object({
@@ -107,7 +109,7 @@ export const getWikiCardDetail = defineRpc({
         sourceTitle: z.string(),
         type: z.enum(["extends", "supersedes", "contradicts", "related"]),
         note: z.string().optional(),
-      }),
+      })
     ),
   }),
 });
@@ -130,5 +132,34 @@ export const triggerWikiOrganize = defineRpc({
   }),
   output: z.object({
     run: WikiOrganizeRunSchema,
+  }),
+});
+
+export const reviewRole = defineRpc({
+  name: "evolution.reviewRole",
+  input: z.object({
+    projectRootPath: z.string().min(1),
+    action: z.enum(["list", "open", "preview", "approve", "dismiss"]),
+    id: z.string().optional(),
+    draft: z.string().optional(),
+    name: z.string().optional(),
+    install: z.boolean().optional(),
+  }),
+  output: z.object({
+    cards: z
+      .array(
+        z.object({
+          id: z.string(),
+          title: z.string(),
+          markdown: z.string(),
+          agentId: z.string().optional(),
+          name: z.string(),
+          family: z.string(),
+        })
+      )
+      .optional(),
+    agentId: z.string().optional(),
+    draft: z.string().optional(),
+    message: z.string().optional(),
   }),
 });

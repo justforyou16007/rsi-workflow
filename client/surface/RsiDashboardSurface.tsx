@@ -1,3 +1,4 @@
+import {RoleCards} from "../panel/RoleCards.js";
 import {
   type PluginScreenProps,
   usePaseo,
@@ -283,6 +284,7 @@ export function RsiDashboardScreen({ theme, layout, navigation }: PluginScreenPr
               安装指南后新建项目主会话，说明演进目标。主会话检查分支和测试脚本，与你确认后自动写入配置。在工作区 RSI 面板核对并启动，不用填表。
             </Text>
           </RsiCard>
+          {installedOnly.map(({projectRootPath})=><RoleCards key={projectRootPath} root={projectRootPath} theme={theme} navigation={navigation}/>)}
 
         </View>
       ) : null}
