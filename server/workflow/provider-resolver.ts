@@ -1,5 +1,4 @@
 import type { ServerPaseoApi } from "../paseo-types.js";
-import type { RsiSettingsValues } from "../../shared/settings.js";
 
 export interface ProviderResolveInput {
   mainProvider: string | null;
@@ -8,7 +7,10 @@ export interface ProviderResolveInput {
   settingsOverride?: string;
 }
 
-export function formatProviderSpec(provider: string | null, model: string | null): string | null {
+export function formatProviderSpec(
+  provider: string | null,
+  model: string | null
+): string | null {
   const p = provider?.trim();
   if (!p) return null;
   const m = model?.trim();
@@ -45,12 +47,15 @@ const AUTO_MODE_PREFERENCE_ORDER = [
 export async function resolveAutoModeId(
   paseo: ServerPaseoApi,
   providerSpec: string,
-  cwd?: string,
+  cwd?: string
 ): Promise<string | undefined> {
   const providerName = extractProviderName(providerSpec);
   try {
     if (typeof paseo.providers?.listModes === "function") {
-      const res = await paseo.providers.listModes(providerName, cwd ? { cwd } : undefined);
+      const res = await paseo.providers.listModes(
+        providerName,
+        cwd ? { cwd } : undefined
+      );
       const modes = res.modes ?? [];
       if (modes.length > 0) {
         const byId = new Map(modes.map((m) => [m.id, m]));
@@ -62,7 +67,7 @@ export async function resolveAutoModeId(
         const fuzzyAuto = modes.find(
           (m) =>
             m.id.toLowerCase().includes("auto") ||
-            m.label.toLowerCase().includes("auto"),
+            m.label.toLowerCase().includes("auto")
         );
         if (fuzzyAuto) {
           return fuzzyAuto.id;
@@ -81,7 +86,7 @@ export async function resolveAutoModeId(
 
 export async function resolveRoleProvider(
   paseo: ServerPaseoApi,
-  input: ProviderResolveInput,
+  input: ProviderResolveInput
 ): Promise<string> {
   const directOverride = input.roleOverride?.trim();
   if (directOverride) return directOverride;
@@ -109,31 +114,4 @@ export async function resolveRoleProvider(
   }
 
   return "claude";
-}
-
-export async function resolveWorkerAndVerifierProviders(
-  paseo: ServerPaseoApi,
-  settings: RsiSettingsValues,
-  params: {
-    mainProvider: string | null;
-    mainModel: string | null;
-    workerProviderOverride?: string;
-    verifierProviderOverride?: string;
-  },
-): Promise<{ workerProvider: string; verifierProvider: string }> {
-  const [workerProvider, verifierProvider] = await Promise.all([
-    resolveRoleProvider(paseo, {
-      mainProvider: params.mainProvider,
-      mainModel: params.mainModel,
-      roleOverride: params.workerProviderOverride,
-      settingsOverride: settings.workerProviderOverride,
-    }),
-    resolveRoleProvider(paseo, {
-      mainProvider: params.mainProvider,
-      mainModel: params.mainModel,
-      roleOverride: params.verifierProviderOverride,
-      settingsOverride: settings.verifierProviderOverride,
-    }),
-  ]);
-  return { workerProvider, verifierProvider };
 }

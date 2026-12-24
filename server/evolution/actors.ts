@@ -105,7 +105,7 @@ export class Actors {
       settingsOverride:
         family === "verifiers"
           ? this.settings.verifierProviderOverride
-          : this.settings.workerProviderOverride,
+          : this.settings.evolutionProviderOverride,
     });
     const modeId = await resolveAutoModeId(this.paseo, provider, cwd);
     const title = `rsi:${family}/${name}`;

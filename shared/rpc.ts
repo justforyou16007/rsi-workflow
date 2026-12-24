@@ -7,7 +7,6 @@ import {
   WikiOrganizeRunSchema,
   WikiOverviewSchema,
   WikiSkillMetaSchema,
-  WorkflowRunSchema,
 } from "./types.js";
 
 export const getProjectInstallStatus = defineRpc({
@@ -41,7 +40,7 @@ export const controlEvolution = defineRpc({
   name: "evolution.control",
   input: z.object({
     projectRootPath: z.string(),
-    action: z.enum(["status", "start", "pause", "resume", "save", "scan"]),
+    action: z.enum(["status", "start", "pause", "resume", "scan"]),
     branch: z.string().optional(),
     goals: z.string().optional(),
     testCommand: z.string().optional(),
@@ -51,6 +50,8 @@ export const controlEvolution = defineRpc({
     goals: z.string(),
     testCommand: z.string(),
     running: z.boolean(),
+    resumable: z.boolean(),
+    configError: z.string().optional(),
     activity: z.array(z.string()),
     issues: z.array(z.object({
       id: z.string(),
@@ -60,65 +61,6 @@ export const controlEvolution = defineRpc({
       markdown: z.string(),
     })),
     error: z.string().optional(),
-  }),
-});
-
-export const launchWorkflow = defineRpc({
-  name: "workflow.launch",
-  input: z.object({
-    projectRootPath: z.string().min(1),
-    projectDisplayName: z.string().min(1),
-    mainWorkspaceId: z.string().min(1),
-    mainAgentId: z.string().nullable(),
-    mainProvider: z.string().nullable(),
-    mainModel: z.string().nullable(),
-    taskTitle: z.string().min(1),
-    taskDetails: z.string().min(1),
-    verificationDetails: z.string().min(1),
-    workerProviderOverride: z.string().optional(),
-    verifierProviderOverride: z.string().optional(),
-  }),
-  output: z.object({
-    run: WorkflowRunSchema,
-  }),
-});
-
-export const refreshWorkflowTask = defineRpc({
-  name: "workflow.refresh_task",
-  input: z.object({
-    runId: z.string().min(1),
-    taskTitle: z.string().min(1),
-    taskDetails: z.string().min(1),
-    verificationDetails: z.string().min(1),
-    notifyAgents: z.boolean().default(true),
-  }),
-  output: z.object({
-    run: WorkflowRunSchema,
-    notifiedWorker: z.boolean(),
-    notifiedVerifier: z.boolean(),
-    warnings: z.array(z.string()),
-  }),
-});
-
-export const listWorkflows = defineRpc({
-  name: "workflow.list",
-  input: z.object({
-    projectRootPath: z.string().optional(),
-    workspaceId: z.string().optional(),
-  }),
-  output: z.object({
-    runs: z.array(WorkflowRunSchema),
-  }),
-});
-
-export const updateWorkflowStatus = defineRpc({
-  name: "workflow.update_status",
-  input: z.object({
-    runId: z.string().min(1),
-    status: z.enum(["running", "completed", "archived"]),
-  }),
-  output: z.object({
-    run: WorkflowRunSchema,
   }),
 });
 

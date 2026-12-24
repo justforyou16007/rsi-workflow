@@ -8,18 +8,13 @@ import {
   getWikiConceptDetail,
   getWikiOverview,
   installToProject,
-  launchWorkflow,
   listInstalledProjects,
-  listWorkflows,
   queryWikiCards,
-  refreshWorkflowTask,
   triggerWikiOrganize,
-  updateWorkflowStatus,
 } from "./shared/rpc.js";
 import { rsiSettings, rsiSettingsSchema, type RsiSettingsValues } from "./shared/settings.js";
 import { registerLifecycleHooks } from "./server/hooks/lifecycle.js";
 import { ProjectInstaller } from "./server/project/installer.js";
-import { WorkflowStore } from "./server/state/workflow-store.js";
 import { WikiMcpHttpHost } from "./server/wiki/mcp-http-server.js";
 import { WikiOrganizerService } from "./server/wiki/organizer.js";
 import {
@@ -28,7 +23,6 @@ import {
   countTotalRelations,
   SharedWikiStore,
 } from "./server/wiki/store.js";
-import { WorkflowOrchestrator } from "./server/workflow/orchestrator.js";
 
 const DEFAULT_SETTINGS: RsiSettingsValues = rsiSettingsSchema.parse({});
 
@@ -54,10 +48,8 @@ export default function contribute(server: PluginServerContext) {
     return wikiStore;
   };
 
-  const workflowStore = new WorkflowStore();
   const projectInstaller = new ProjectInstaller();
   const organizer = new WikiOrganizerService(getStore, getSettings);
-  const orchestrator = new WorkflowOrchestrator(workflowStore, projectInstaller, getSettings);
 
   const mcpHost = new WikiMcpHttpHost(
     getStore,
@@ -68,11 +60,6 @@ export default function contribute(server: PluginServerContext) {
         }
         await organizer.maybeAutoTrigger(latestPaseoApi, info);
       },
-    },
-    {
-      getPaseo: () => latestPaseoApi,
-      orchestrator,
-      workflowStore,
     },
   );
 
@@ -142,33 +129,6 @@ export default function contribute(server: PluginServerContext) {
   server.handle(controlEvolution, (input, ctx) => {
     latestPaseoApi = ctx.paseo;
     return evolution.control(input, ctx.paseo);
-  });
-
-  // Workflow orchestration RPCs
-  server.handle(launchWorkflow, async (input, ctx) => {
-    latestPaseoApi = ctx.paseo;
-    const run = await orchestrator.launchWorkflow(ctx.paseo, input);
-    return { run };
-  });
-
-  server.handle(refreshWorkflowTask, async (input, ctx) => {
-    latestPaseoApi = ctx.paseo;
-    return orchestrator.refreshTask(ctx.paseo, input);
-  });
-
-  server.handle(listWorkflows, async (input, ctx) => {
-    latestPaseoApi = ctx.paseo;
-    const runs = await workflowStore.listRuns({
-      projectRootPath: input.projectRootPath,
-      workspaceId: input.workspaceId,
-    });
-    return { runs };
-  });
-
-  server.handle(updateWorkflowStatus, async ({ runId, status }, ctx) => {
-    latestPaseoApi = ctx.paseo;
-    const run = await workflowStore.updateRunStatus(runId, status);
-    return { run };
   });
 
   // Shared LLM Wiki UI RPCs (note: organize is internal UI/auto-only, NEVER exposed as an MCP tool)

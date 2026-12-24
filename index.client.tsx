@@ -36,7 +36,7 @@ export default function contribute(client: PluginClientContext) {
     }),
   );
 
-  // 2. Contextual workspace panel for launching Worker/Verifier & synchronously refreshing task.md.
+  // 2. Contextual workspace panel for project evolution.
   cleanups.push(
     client.addWorkspacePanel({
       id: "rsi-panel",
@@ -64,7 +64,7 @@ export default function contribute(client: PluginClientContext) {
       id: "open-rsi-dashboard",
       title: "打开 RSI Workflow 总览（工作流 / 项目安装 / 共享 Wiki）",
       icon: "Workflow",
-      keywords: ["rsi", "workflow", "wiki", "worker", "verifier"],
+      keywords: ["rsi", "workflow", "wiki", "evolution"],
       context: "global",
       onSelect({ openSurface }) {
         openSurface("dashboard");
@@ -75,9 +75,9 @@ export default function contribute(client: PluginClientContext) {
   cleanups.push(
     client.addCommandCenterItem({
       id: "open-rsi-workspace-panel",
-      title: "打开当前工作区 RSI 控制台（启动 / 刷新任务）",
+      title: "打开当前工作区 RSI 控制台（确认启动 / 查看进度）",
       icon: "GitFork",
-      keywords: ["rsi", "worker", "verifier", "task"],
+      keywords: ["rsi", "evolution", "issue"],
       context: "workspace",
       onSelect({ openPanel }) {
         openPanel("rsi-panel", { location: "explorer" });
@@ -103,7 +103,7 @@ export default function contribute(client: PluginClientContext) {
   cleanups.push(
     client.addSlashCommand({
       name: "rsi-panel",
-      description: "打开当前工作区的 RSI Workflow 面板（创建 worker/verifier 或刷新 task.md）",
+      description: "打开当前工作区的 RSI Workflow 面板（查看配置、演进进度与问题）",
       argumentHint: "",
       context: "workspace",
       onSubmit({ openPanel }) {

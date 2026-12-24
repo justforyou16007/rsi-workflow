@@ -1,19 +1,8 @@
-export const TASK_PATH_START_MARKER = "<!-- RSI-TASK-PATH:START -->";
-export const TASK_PATH_END_MARKER = "<!-- RSI-TASK-PATH:END -->";
 export const RSI_CLAUDE_SIGNATURE = "# rsi workflow指南";
 
-export function formatTaskPathBlock(taskFilePath?: string | null): string {
-  const line = taskFilePath
-    ? `当前任务文件位置：\`${taskFilePath}\``
-    : "项目演进：由用户在 RSI 面板确认启动。旧版任务文件：未设置。";
-  return [TASK_PATH_START_MARKER, line, TASK_PATH_END_MARKER].join("\n");
-}
-
-export function renderRsiClaudeMd(taskFilePath?: string | null): string {
+export function renderRsiClaudeMd(): string {
   return [
     RSI_CLAUDE_SIGNATURE,
-    "",
-    formatTaskPathBlock(taskFilePath),
     "",
     "## 元工作流",
     "CLAUDE.md 规定所有 Agent 怎么工作；.rsi/goals.md 是项目演进方向和优先级的唯一来源；.rsi/roles/<角色族>/<名称>.md 只描述专业能力和职责。角色和任务指令不得覆盖红线。",
@@ -22,8 +11,10 @@ export function renderRsiClaudeMd(taskFilePath?: string | null): string {
     "验证后的可复用经验由项目 subagent 用 wiki_begin_ingest 暂存真实效果和证据文件，读 SCHEMA.md 与 index.md，在隔离目录编写问题、解决方案、效果、证据四段卡片，关联技能、证据和相关卡片，再调用 wiki_commit_ingest；失败修正或 wiki_abort_ingest。",
     "",
     "## 主会话职责",
-    "与用户讨论并确认目标（## G001 [P1] 标题，P0 最高至 P3）和专业分工，再维护 .rsi/goals.md 与 .rsi/roles/{producers,schedulers,consumers,verifiers}/*.md。修改目标不回审旧 Issue。由用户在 RSI 面板确认演进分支和集成命令并启动。",
-    "普通问答只读 .rsi/issues、.rsi/evidence、.rsi/runtime.json 和 Git，不唤醒执行角色。仅当用户明确选择旧版单任务并确认需求时才调用 rsi_launch_workflow 或 rsi_refresh_task，旧版执行按 task.md。",
+    "配置演进时，先读取项目根目录 .rsi/evolution.json、.rsi/goals.md 和角色文件（如有），检查 Git 分支、worktree、依赖锁文件、测试脚本及 CI。主动给出可在全新 worktree 执行的完整集成命令（含必要依赖准备）、未检出的本地演进分支、目标优先级和验收方法。只询问无法从仓库确定的事项，不让用户填表。",
+    "在聊天中列出具体分支、起点、完整命令、目标与约束，先取得用户确认。若缺少分支，明确征得同意后用 git branch <分支> <已确认的提交> 创建，不切换、不重置、不推送。确认前不得写入或执行命令测试。",
+    '确认后在项目根目录自动创建 .rsi/，将目标和约束写入 .rsi/goals.md（每项目标用 ## G001 [P1] 标题，编号唯一，P0 最高至 P3），将配置写入 .rsi/evolution.json，严格格式为 {"branch":"已确认分支","testCommand":"已确认命令"}。不得写入凭据。只改目标时不要改分支和命令，不重审旧 Issue。按确认的分工维护 .rsi/roles/{producers,schedulers,consumers,verifiers}/*.md。',
+    "写后回读核对，告知用户在 RSI 面板直接确认启动，无需重新填写。运行期间不要更换分支或命令。普通问答只读 .rsi/issues、.rsi/evidence、.rsi/runtime.json 和 Git，不联系执行角色。",
     "",
     "## 角色工作约束",
     "演进角色不直接联系其他会话，不修改目标或队列。只有插件可推进稳定分支。",
@@ -77,58 +68,4 @@ export function installGuide(previous: string) {
     ? rules
     : standard + "\n" + rules.slice("## 红线".length);
   return fresh.replace(standard, () => preserved);
-}
-
-/**
- * Updates only the task.md location block inside an existing RSI CLAUDE.md without touching
- * any user-added Redline items or other sections. If the file isn't an RSI CLAUDE.md yet,
- * returns a fresh template pointing to `taskFilePath`.
- */
-export function upsertTaskPathInClaudeMd(
-  existingContent: string | null,
-  taskFilePath: string
-): string {
-  const block = formatTaskPathBlock(taskFilePath);
-  if (!existingContent || !existingContent.includes(RSI_CLAUDE_SIGNATURE)) {
-    return renderRsiClaudeMd(taskFilePath);
-  }
-  // Migrate the old generated workflow without replacing project-specific redlines.
-  if (
-    existingContent.includes(
-      "阻塞升级与红线授权（worker / verifier -> 主会话）"
-    )
-  ) {
-    const current = renderRsiClaudeMd(taskFilePath);
-    const section = /^## 元工作流\r?\n[\s\S]*?(?=^## 红线\r?$)/m;
-    existingContent = existingContent.replace(
-      section,
-      () => current.match(section)![0]
-    );
-  }
-  const markerRegex = new RegExp(
-    `${escapeRegExp(TASK_PATH_START_MARKER)}[\\s\\S]*?${escapeRegExp(
-      TASK_PATH_END_MARKER
-    )}`
-  );
-  if (markerRegex.test(existingContent)) {
-    return existingContent.replace(markerRegex, block);
-  }
-  return existingContent.replace(
-    RSI_CLAUDE_SIGNATURE,
-    `${RSI_CLAUDE_SIGNATURE}\n\n${block}`
-  );
-}
-
-export function extractTaskPathFromClaudeMd(content: string): string | null {
-  const markerRegex = new RegExp(
-    `${escapeRegExp(
-      TASK_PATH_START_MARKER
-    )}\\r?\\n([\\s\\S]*?)\\r?\\n${escapeRegExp(TASK_PATH_END_MARKER)}`
-  );
-  const match = content.match(markerRegex);
-  return match ? match[1].trim() : null;
-}
-
-function escapeRegExp(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }

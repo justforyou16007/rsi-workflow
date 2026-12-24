@@ -32,7 +32,7 @@ it("reads current project guidance for every family even outside the project che
     const actors = new Actors(
       paseo,
       rsiSettingsSchema.parse({
-        workerProviderOverride: "claude",
+        evolutionProviderOverride: "claude",
         verifierProviderOverride: "claude",
       }),
       roles,

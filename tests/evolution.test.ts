@@ -1,5 +1,11 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync, readFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+  readFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -26,7 +32,7 @@ describe("项目演进", () => {
       const root = mkdtempSync(join(tmpdir(), "evolution-test-"));
       const service = new EvolutionService(async () =>
         rsiSettingsSchema.parse({
-          workerProviderOverride: "claude",
+          evolutionProviderOverride: "claude",
           verifierProviderOverride: "claude",
         })
       );
@@ -122,16 +128,38 @@ describe("项目演进", () => {
         git(root, "commit", "-m", "base");
         git(root, "branch", "evolution");
         const initial = git(root, "rev-parse", "main");
-        await service.control(
-          {
-            action: "start",
+        mkdirSync(join(root, ".rsi"));
+        writeFileSync(join(root, ".rsi/goals.md"), "## G001 [P1] 吞吐量 1000");
+        writeFileSync(
+          join(root, ".rsi/evolution.json"),
+          JSON.stringify({
             branch: "evolution",
-            goals: "## G001 [P1] 吞吐量 1000",
-            projectRootPath: root,
             testCommand:
               scenario === "failed tests"
                 ? 'node -e "process.exit(1)"'
                 : "node -e \"if(require('fs').readFileSync('rate','utf8')!=='720') process.exit(1)\"",
+          })
+        );
+        const { branch, goals, testCommand } = await status();
+        await expect(
+          service.control(
+            {
+              action: "start",
+              projectRootPath: root,
+              branch,
+              goals,
+              testCommand: "different",
+            },
+            paseo
+          )
+        ).rejects.toThrow("配置已变化");
+        await service.control(
+          {
+            action: "start",
+            projectRootPath: root,
+            branch,
+            goals,
+            testCommand,
           },
           paseo
         );
@@ -179,14 +207,8 @@ describe("项目演进", () => {
           scenario === "improved" ? [initial, checked] : [initial]
         );
         expect(git(root, "rev-parse", "main")).toBe(initial);
-        await service.control(
-          {
-            action: "save",
-            goals: "## G002 [P0] 新目标",
-            projectRootPath: root,
-          },
-          paseo
-        );
+        writeFileSync(join(root, ".rsi/goals.md"), "## G002 [P0] 新目标");
+        expect((await status()).goals).toContain("新目标");
         expect((await status()).issues).toEqual(issues);
       } finally {
         service.stop();

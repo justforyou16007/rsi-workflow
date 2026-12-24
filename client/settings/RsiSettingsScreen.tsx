@@ -147,21 +147,21 @@ export function RsiSettingsScreen({ theme }: PluginSurfaceProps) {
         </SettingsCard>
       </SettingsSection>
 
-      <SettingsSection title="旧版工作流模型覆盖与刷新通知">
+      <SettingsSection title="演进角色与整理模型">
         <SettingsCard>
           <SettingsInput
-            label="旧版 Worker 默认模型覆盖（可选）"
-            hint="格式 provider/model；留空则默认继承主会话的模型"
-            initialValue={values.workerProviderOverride}
-            onChangeText={(text) => updateField("workerProviderOverride", text)}
-            placeholder="留空 = 继承主会话"
+            label="生产者、调度者和消费者 默认模型覆盖（可选）"
+            hint="格式 provider/model；留空则自动检测可用模型"
+            initialValue={values.evolutionProviderOverride}
+            onChangeText={(text) => updateField("evolutionProviderOverride", text)}
+            placeholder="留空 = 自动检测"
           />
           <SettingsInput
-            label="旧版 Verifier 默认模型覆盖（可选）"
-            hint="格式 provider/model；留空则默认继承主会话的模型"
+            label="验证者 默认模型覆盖（可选）"
+            hint="格式 provider/model；留空则自动检测可用模型"
             initialValue={values.verifierProviderOverride}
             onChangeText={(text) => updateField("verifierProviderOverride", text)}
-            placeholder="留空 = 继承主会话"
+            placeholder="留空 = 自动检测"
           />
           <SettingsInput
             label="Wiki 整理会话模型覆盖（可选）"
@@ -169,12 +169,6 @@ export function RsiSettingsScreen({ theme }: PluginSurfaceProps) {
             initialValue={values.organizerProviderOverride}
             onChangeText={(text) => updateField("organizerProviderOverride", text)}
             placeholder="留空 = 自动检测"
-          />
-          <SettingsSwitch
-            label="旧版 task.md 刷新后默认通知双方会话"
-            hint="主会话刷新任务时，同步更新双侧 task.md 后自动发消息提示 worker 与 verifier 重读"
-            value={values.notifyPeersOnRefresh}
-            onValueChange={(v) => updateField("notifyPeersOnRefresh", v)}
           />
         </SettingsCard>
       </SettingsSection>

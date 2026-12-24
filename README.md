@@ -8,12 +8,12 @@
 - `.rsi/goals.md`：只写演进方向、优先级、衡量方式和约束，不写角色操作步骤。
 - `.rsi/roles/<角色族>/<名称>.md`：只写该角色擅长什么、负责什么。启动前配置，角色不得覆盖项目红线。
 
-从 0.0.x 升级：在项目安装页备份并重新安装指南，核对自定义红线及备份中的其他项目规则，再新建主会话。重装会替换指南正文，保留 `## 红线` 章节；检测到旧双角色模板时，演进会话改用新版通用工作方法。
+升级后：在项目安装页备份并重新安装指南，核对自定义红线及备份中的其他项目规则，再新建主会话。重装会替换指南正文，保留 `## 红线` 章节；检测到旧双角色模板时，演进会话改用新版通用工作方法。
 
 ## 启动项目演进
 
-1. 在可信 Git 仓库中准备一个已有、未在任何工作树检出的本地分支，例如 `evolution`。项目应已配置 Git 提交身份；并发集成使用支持 `merge-tree --write-tree` 的 Git。
-2. 在 **RSI 面板 → 项目演进** 填写分支、集成命令和目标，点击启动并再次确认。命令在干净的临时目录运行，需自行包含依赖准备，例如 `npm ci && npm test`。它以宿主账户执行，不是安全沙箱；不要填写凭据。授权仅限本地推进，不推送。
+1. 在可信项目中安装指南后新建主会话，直接说明目标。例如：“希望降低查询延迟，但不能破坏现有功能。请检查项目并配置演进。”主会话检查分支、工作树、依赖和 CI，提出目标优先级、验收方式、分支及完整测试命令。缺少分支时，经确认可从指定提交创建，不切换当前工作区。
+2. 在聊天确认后，主会话写入 `.rsi/goals.md` 和 `.rsi/evolution.json`（例如 `{"branch":"rsi/evolution","testCommand":"npm ci && npm test"}`）。面板自动读取，无需填写。请核对后点击“确认授权并启动”。命令以宿主账户在全新工作目录执行，不是安全沙箱，不要写入凭据。只推进未被任何工作树检出的本地分支，不推送。启动时如果文件和预览不一致，需刷新重新确认。运行时不会热切换命令或分支。
 3. 目标示例（唯一文件 `.rsi/goals.md`，P0 优先）：
 
 ```markdown
@@ -31,24 +31,19 @@
 
 Issue 仅 OPEN/CLOSED。未完全解决时派生关联新单并附有效和无效动作、报告、集成日志。无可行方向则保留 OPEN；同一链连续未产生新版本时暂停自动重派，等待手动扫描或新版本。工作目录不干净时保留并在活动栏提示。请将项目本地 `.rsi/` 加入本地 Git 排除规则，避免将运行记录和证据提交到业务分支。角色指令和工作副本并非操作系统权限隔离。
 
-## 兼容功能与共享 Wiki
+## 共享 Wiki 与项目安装
 
-1. **旧版单任务：主会话驱动的三角色 Worktree 隔离协作**：
-   - 在项目安装 `CLAUDE.md` 后，直接在**项目主会话的对话**中与 AI 反复讨论并敲定「精确的任务详情」和「如何验证的详情」；
-   - 用户确认后，**主会话自动调用内置的 `rsi-workflow` MCP 工具（`rsi_launch_workflow`）**，在 Paseo 中创建两个 git worktree 隔离工作区及命名会话 `worker`、`verifier`（默认继承主会话模型，可按角色覆盖）；
-   - 自动写入双侧 `task.md`（含执行双方 Agent ID / Worktree 路径 / 分支）并同步更新双侧 `CLAUDE.md` 中的任务文件位置；
-   - 后续主会话中修正任务或验收标准后，**主会话自动调用 `rsi_refresh_task`** 同步刷新双方 `task.md` 并通知双方重读；工作区 `RSI 面板` 负责实时展示状态、会话跳转与可选手动兜底。
-2. **多项目共享、由项目 Subagent 直接驱动的原子 LLM Wiki MCP（完整落实 Karpathy LLM Wiki 三层思想，彻底无 60s 超时且不污染 Paseo workspace 列表）**：
+1. **多项目共享、由项目 Subagent 直接驱动的原子 LLM Wiki MCP（完整落实 Karpathy LLM Wiki 三层思想，彻底无 60s 超时且不污染 Paseo workspace 列表）**：
    - 默认存储于 `~/.rsi-wiki`（可在设置页修改），采用三层结构：**不可变原始层**（`raw/assets/sha256/`）+ **编译知识层**（`cards/`、`concepts/` 跨项目概念综合页、`skills/`、`index.md`、`log.md`）+ **规则层**（`SCHEMA.md` + 后台规则闸门）；
-   - **项目侧 Subagent 驱动检索**：`worker` / `verifier` 派发自己的 subagent，直接调用毫秒级只读 MCP 工具（`wiki_list_index` / `wiki_query` → `wiki_get_card` / `wiki_get_concept` / `wiki_get_skill`）顺着卡片间的 `extends / supersedes / contradicts / related` 关系链追溯历史做法、效果、证据与 skills，结束后由 agent harness 自动回调父会话；
+   - **项目侧 Subagent 驱动检索**：项目角色 派发自己的 subagent，直接调用毫秒级只读 MCP 工具（`wiki_list_index` / `wiki_query` → `wiki_get_card` / `wiki_get_concept` / `wiki_get_skill`）顺着卡片间的 `extends / supersedes / contradicts / related` 关系链追溯历史做法、效果、证据与 skills，结束后由 agent harness 自动回调父会话；
    - **项目侧 Subagent 驱动写入与建链（两阶段轻量事务，永不超时、不新建 Paseo workspace）**：
      1. subagent 调用 `wiki_begin_ingest`（传入本机 `effectFiles`、`evidenceFiles` 与可选 `externalSkillFiles`），毫秒级把文件和主库快照暂存进隔离目录（此时主库丝毫未动）；
      2. subagent 自己在隔离目录编译四段式卡片、引用或新建 `skills/<slug>/SKILL.md`、建立双向卡片关系并更新概念页；
      3. subagent 调用 `wiki_commit_ingest` 运行规则闸门（强制四段式完整、关系无断链、零悬空 skill/归档文件/概念页），不通过即当场修正重试，通过后一次性原子提交并清理隔离目录；
    - **内部整理不对外暴露 MCP 接口**：保持后台按阈值自动触发 + 前端手动触发，复用固定的 Paseo workspace 运行 `wiki-organizer` 会话，结合 `MERGE_CANDIDATES.json` 与 `LINT_HINTS.json` 合并卡片、清理悬空与更新概念页，结束后经规则闸门原子提交。
-3. **项目安装**：
+2. **项目安装**：
    - 在 Paseo 前端侧边栏 `RSI Workflow -> 项目安装` 或工作区面板一键安装；
-   - 目标项目如已有 `CLAUDE.md`，先备份为 `CLAUDE.md.bak`（已有则带时间戳备份）再写入内置 `CLAUDE.md`（包含元工作流、三条角色工作约束和三条红线）。
+   - 目标项目如已有 `CLAUDE.md`，先备份为 `CLAUDE.md.bak`（已有则带时间戳备份）再写入内置 `CLAUDE.md`（包含元工作流、角色工作约束和三条红线）。
 
 ## 在 Paseo 前端安装与使用
 
@@ -57,8 +52,8 @@ Issue 仅 OPEN/CLOSED。未完全解决时派生关联新单并附有效和无�
    `/home/liu/projects/rsi-workflow`
    （或推送到 GitHub 后直接安装 `github:justforyou16007/<repo>`）。
 3. 启用后即可在 Paseo 界面直接使用：
-   - 左侧边栏 **RSI Workflow**：管理所有工作流、给项目安装 `CLAUDE.md`、检索共享 LLM Wiki 与手动触发整理。
-   - 任意工作区右上角 **RSI** 按钮（或输入框 `/rsi-panel`、`/rsi-install`）：配置并启动项目演进，或查看旧版任务。
+   - 左侧边栏 **RSI Workflow**：查看演进说明、给项目安装 `CLAUDE.md`、检索共享 LLM Wiki 与手动触发整理。
+   - 任意工作区右上角 **RSI** 按钮（或输入框 `/rsi-panel`、`/rsi-install`）：查看主会话生成的配置、确认启动并跟踪进度。
    - **Settings → Plugins → rsi-workflow**：配置共享 Wiki 目录、MCP 端口、自动整理阈值与各角色模型覆盖。
 
 ## 本地校验与测试

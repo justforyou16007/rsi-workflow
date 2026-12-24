@@ -13,7 +13,6 @@ import {
   getWikiOverview,
   installToProject,
   listInstalledProjects,
-  listWorkflows,
   queryWikiCards,
   triggerWikiOrganize,
 } from "../../shared/rpc.js";
@@ -24,7 +23,6 @@ import type {
   WikiOverview,
   WikiRelationType,
   WikiSkillMeta,
-  WorkflowRun,
 } from "../../shared/types.js";
 import {
   RsiBadge,
@@ -48,7 +46,6 @@ export function RsiDashboardScreen({ theme, layout, navigation }: PluginScreenPr
   const paseo = usePaseo();
   const toast = useToast();
 
-  const callListWorkflows = useRpc(listWorkflows);
   const callListInstalled = useRpc(listInstalledProjects);
   const callInstallStatus = useRpc(getProjectInstallStatus);
   const callInstall = useRpc(installToProject);
@@ -61,8 +58,6 @@ export function RsiDashboardScreen({ theme, layout, navigation }: PluginScreenPr
   const [tab, setTab] = useState<DashboardTab>("workflows");
   const [busy, setBusy] = useState(false);
 
-  // Tab 1: Workflows
-  const [runs, setRuns] = useState<WorkflowRun[]>([]);
 
   // Tab 2: Projects
   const [projects, setProjects] = useState<RegisteredProjectItem[]>([]);
@@ -90,11 +85,6 @@ export function RsiDashboardScreen({ theme, layout, navigation }: PluginScreenPr
     meta: WikiConceptMeta;
     markdown: string;
   } | null>(null);
-
-  const loadWorkflows = useCallback(async () => {
-    const res = await callListWorkflows({});
-    setRuns(res.runs);
-  }, [callListWorkflows]);
 
   const loadProjects = useCallback(async () => {
     const [paseoProjects, installed] = await Promise.all([
@@ -142,15 +132,14 @@ export function RsiDashboardScreen({ theme, layout, navigation }: PluginScreenPr
   const refreshActiveTab = useCallback(async () => {
     setBusy(true);
     try {
-      if (tab === "workflows") await loadWorkflows();
-      else if (tab === "projects") await loadProjects();
+      if (tab !== "wiki") await loadProjects();
       else await loadWiki();
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
     } finally {
       setBusy(false);
     }
-  }, [tab, loadWorkflows, loadProjects, loadWiki, toast]);
+  }, [tab, loadProjects, loadWiki, toast]);
 
   useEffect(() => {
     void refreshActiveTab();
@@ -231,7 +220,7 @@ export function RsiDashboardScreen({ theme, layout, navigation }: PluginScreenPr
       <RsiSectionTitle
         theme={theme}
         title="RSI Workflow"
-        subtitle="主会话只读取证 · Worker ↔ Verifier 独立协作 · 共享 LLM Wiki"
+        subtitle="主会话只读取证 · 四族协作 · 共享 LLM Wiki"
         trailing={
           <RsiButton
             theme={theme}
@@ -291,84 +280,10 @@ export function RsiDashboardScreen({ theme, layout, navigation }: PluginScreenPr
           <RsiCard theme={theme}>
             <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "700" }}>项目演进</Text>
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-              请在目标项目的工作区面板设置目标、已有演进分支与集成命令，并明确授权启动。本页保留旧版工作流记录与会话入口。
+              安装指南后新建项目主会话，说明演进目标。主会话检查分支和测试脚本，与你确认后自动写入配置。在工作区 RSI 面板核对并启动，不用填表。
             </Text>
           </RsiCard>
 
-          {runs.length === 0 ? (
-            <RsiCard theme={theme}>
-              <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600" }}>
-                暂无活跃的 RSI 工作流
-              </Text>
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
-                旧版 worker / verifier 工作流记录会显示在这里。
-              </Text>
-            </RsiCard>
-          ) : (
-            runs.map((run) => (
-              <RsiCard key={run.runId} theme={theme}>
-                <View
-                  style={{
-                    flexDirection: "row",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    gap: 8,
-                  }}
-                >
-                  <View style={{ flex: 1, gap: 2 }}>
-                    <Text
-                      style={{ color: theme.colors.foreground, fontSize: 15, fontWeight: "700" }}
-                    >
-                      {run.taskTitle}
-                    </Text>
-                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-                      {run.projectDisplayName} · {run.runId} · Revision v{run.taskRevision}
-                    </Text>
-                  </View>
-                  <RsiBadge
-                    theme={theme}
-                    label={run.status}
-                    tone={run.status === "completed" ? "success" : "accent"}
-                  />
-                </View>
-
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-                  Worker: {run.workerBranch} ({run.workerProvider})
-                </Text>
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-                  Verifier: {run.verifierBranch} ({run.verifierProvider})
-                </Text>
-
-                {navigation ? (
-                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-                    <RsiButton
-                      theme={theme}
-                      label="打开主工作区"
-                      icon="MessageSquare"
-                      variant="secondary"
-                      onPress={() =>
-                        navigation.openWorkspace({ workspaceId: run.mainWorkspaceId })
-                      }
-                    />
-                    <RsiButton
-                      theme={theme}
-                      label="打开 Worker"
-                      icon="Hammer"
-                      variant="primary"
-                      onPress={() => navigation.openAgent({ agentId: run.workerAgentId })}
-                    />
-                    <RsiButton
-                      theme={theme}
-                      label="打开 Verifier"
-                      icon="ShieldCheck"
-                      variant="secondary"
-                      onPress={() => navigation.openAgent({ agentId: run.verifierAgentId })}
-                    />
-                  </View>
-                ) : null}
-              </RsiCard>
-            ))
-          )}
         </View>
       ) : null}
 
@@ -671,7 +586,7 @@ export function RsiDashboardScreen({ theme, layout, navigation }: PluginScreenPr
               </Text>
               {cards.length === 0 ? (
                 <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-                  暂无匹配的知识卡片。verifier 与 worker 验证归档后会自动出现在这里。
+                  暂无匹配的知识卡片。项目角色 验证归档后会自动出现在这里。
                 </Text>
               ) : (
                 cards.map((card) => (

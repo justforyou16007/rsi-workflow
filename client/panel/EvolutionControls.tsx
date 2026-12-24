@@ -3,18 +3,14 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import { controlEvolution } from "../../shared/rpc.js";
-import {
-  RsiBadge,
-  RsiButton,
-  RsiCard,
-  RsiInput,
-} from "../components/common.js";
+import { RsiBadge, RsiButton, RsiCard } from "../components/common.js";
 
 type EvolutionStatus = {
   branch: string;
   goals: string;
   testCommand: string;
   running: boolean;
+  resumable: boolean;
   activity: string[];
   issues: Array<{
     id: string;
@@ -24,14 +20,9 @@ type EvolutionStatus = {
     markdown: string;
   }>;
   error?: string;
+  configError?: string;
 };
-type EvolutionAction =
-  | "status"
-  | "start"
-  | "pause"
-  | "resume"
-  | "save"
-  | "scan";
+type EvolutionAction = "status" | "start" | "pause" | "resume" | "scan";
 
 export function EvolutionControls({
   projectRootPath,
@@ -42,13 +33,8 @@ export function EvolutionControls({
 }) {
   const callEvolution = useRpc(controlEvolution);
   const [status, setStatus] = useState<EvolutionStatus | null>(null);
-  const [branch, setBranch] = useState("");
-  const [goals, setGoals] = useState("");
-  const [testCommand, setTestCommand] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [confirmStart, setConfirmStart] = useState(false);
-  const initialized = useRef(false);
   const pending = useRef(false);
 
   const refresh = useCallback(async () => {
@@ -56,26 +42,15 @@ export function EvolutionControls({
     try {
       const result = await callEvolution({ projectRootPath, action: "status" });
       setStatus(result);
-      setError(result.error ?? "");
-      if (!initialized.current && !result.error) {
-        setBranch(result.branch);
-        setGoals(result.goals);
-        setTestCommand(result.testCommand);
-        initialized.current = true;
-      }
+      setError(result.configError ?? result.error ?? "");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
   }, [callEvolution, projectRootPath]);
 
   useEffect(() => {
-    initialized.current = false;
     setStatus(null);
     setError("");
-    setBranch("");
-    setGoals("");
-    setTestCommand("");
-    setConfirmStart(false);
     void refresh();
     const timer = setInterval(() => void refresh(), 5000);
     return () => clearInterval(timer);
@@ -85,16 +60,20 @@ export function EvolutionControls({
     if (pending.current) return;
     pending.current = true;
     setBusy(true);
-    setConfirmStart(false);
     try {
       const result = await callEvolution({
         projectRootPath,
         action,
-        ...(action === "start" ? { branch, goals, testCommand } : {}),
-        ...(action === "save" ? { goals } : {}),
+        ...(action === "start" && status
+          ? {
+              branch: status.branch,
+              goals: status.goals,
+              testCommand: status.testCommand,
+            }
+          : {}),
       });
       setStatus(result);
-      setError(result.error ?? "");
+      setError(result.configError ?? result.error ?? "");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -122,58 +101,23 @@ export function EvolutionControls({
         />
       </View>
       <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-        启动授权在独立验证和临时 worktree
+        安装指南后新建主会话，说明目标并确认方案。主会话自动写入配置，无需填表。核对下方命令后再授权：在独立验证和临时
+        worktree
         中的集成命令成功后，将变更提升至已有且未检出的本地演进分支；不会推送。暂停停止新的派发与合并。
       </Text>
-      <RsiInput
-        theme={theme}
-        label="已有演进分支"
-        value={branch}
-        onChangeText={(value) => {
-          setBranch(value);
-          setConfirmStart(false);
-        }}
-        placeholder="例如 evolution"
-      />
-      <RsiInput
-        theme={theme}
-        label="集成命令（在临时 worktree 的 shell 中执行）"
-        value={testCommand}
-        onChangeText={(value) => {
-          setTestCommand(value);
-          setConfirmStart(false);
-        }}
-        placeholder="例如 npm test"
-      />
-      <RsiInput
-        theme={theme}
-        label="目标"
-        hint="每项目标以 ## G001 [P1] 标题 开头，后接正文；P0 最高，至 P3。"
-        value={goals}
-        onChangeText={(value) => {
-          setGoals(value);
-          setConfirmStart(false);
-        }}
-        multiline
-        minHeight={120}
-        placeholder={"## G001 [P1] 标题\n目标描述"}
-      />
-      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-        角色定义：.rsi/roles/&#123;producers,schedulers,consumers,verifiers&#125;/*.md
+      <Text selectable style={{ color: theme.colors.foreground }}>
+        {status?.goals || "等待主会话写入 .rsi/goals.md"}
+      </Text>
+      <Text selectable style={{ color: theme.colors.foreground }}>
+        演进分支：{status?.branch || "未配置"}
+        {"\n"}集成命令：{status?.testCommand || "未配置"}
       </Text>
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
         <RsiButton
           theme={theme}
-          label="仅保存目标"
-          variant="secondary"
-          disabled={busy}
-          onPress={() => void act("save")}
-        />
-        <RsiButton
-          theme={theme}
           label="扫描"
           variant="secondary"
-          disabled={busy}
+          disabled={busy || !status?.running}
           onPress={() => void act("scan")}
         />
         <RsiButton
@@ -194,40 +138,19 @@ export function EvolutionControls({
         ) : (
           <RsiButton
             theme={theme}
-            label="恢复"
+            label={status?.resumable ? "恢复" : "确认授权并启动"}
             variant="secondary"
-            disabled={busy || !status}
-            onPress={() => void act("resume")}
+            disabled={
+              busy ||
+              !status?.branch ||
+              !status.testCommand ||
+              !status.goals ||
+              !!status.configError
+            }
+            onPress={() => void act(status?.resumable ? "resume" : "start")}
           />
         )}
-        <RsiButton
-          theme={theme}
-          label={confirmStart ? "确认授权并启动" : "启动演进"}
-          disabled={
-            busy ||
-            !status ||
-            status.running ||
-            !branch.trim() ||
-            !testCommand.trim()
-          }
-          onPress={() =>
-            confirmStart ? void act("start") : setConfirmStart(true)
-          }
-        />
-        {confirmStart ? (
-          <RsiButton
-            theme={theme}
-            label="取消"
-            variant="secondary"
-            onPress={() => setConfirmStart(false)}
-          />
-        ) : null}
       </View>
-      {confirmStart ? (
-        <Text style={{ color: theme.colors.statusWarning, fontSize: 12 }}>
-          再次点击确认即授权上述本地分支提升及执行集成命令。
-        </Text>
-      ) : null}
       {error ? (
         <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>
           {error}
@@ -235,10 +158,6 @@ export function EvolutionControls({
       ) : null}
       {status ? (
         <>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-            当前分支：{status.branch || "未设置"} · 集成命令：
-            {status.testCommand || "未设置"}
-          </Text>
           <Text
             style={{
               color: theme.colors.foreground,

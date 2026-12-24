@@ -1,44 +1,11 @@
 import { z } from "zod";
 
-export const RsiRoleSchema = z.enum(["main", "worker", "verifier"]);
-export type RsiRole = z.infer<typeof RsiRoleSchema>;
-
-export const WorkflowRunStatusSchema = z.enum(["running", "completed", "archived"]);
-export type WorkflowRunStatus = z.infer<typeof WorkflowRunStatusSchema>;
-
-export const WorkflowRunSchema = z.object({
-  runId: z.string(),
-  projectRootPath: z.string(),
-  projectDisplayName: z.string(),
-  mainWorkspaceId: z.string(),
-  mainAgentId: z.string().nullable(),
-  workerWorkspaceId: z.string(),
-  workerAgentId: z.string(),
-  workerWorktreePath: z.string(),
-  workerBranch: z.string(),
-  verifierWorkspaceId: z.string(),
-  verifierAgentId: z.string(),
-  verifierWorktreePath: z.string(),
-  verifierBranch: z.string(),
-  taskTitle: z.string(),
-  taskDetails: z.string(),
-  verificationDetails: z.string(),
-  taskRevision: z.number().int().positive(),
-  status: WorkflowRunStatusSchema,
-  workerProvider: z.string(),
-  verifierProvider: z.string(),
-  createdAt: z.string(),
-  updatedAt: z.string(),
-});
-export type WorkflowRun = z.infer<typeof WorkflowRunSchema>;
-
 export const ProjectInstallStatusSchema = z.object({
   projectRootPath: z.string(),
   installed: z.boolean(),
   hasClaudeMd: z.boolean(),
   hasBackup: z.boolean(),
   backupPath: z.string().nullable(),
-  taskPathLine: z.string().nullable(),
 });
 export type ProjectInstallStatus = z.infer<typeof ProjectInstallStatusSchema>;
 

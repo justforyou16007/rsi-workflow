@@ -1,10 +1,5 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { z } from "zod";
-import {
-  handleWorkflowMcpRpcMessage,
-  type WorkflowMcpDeps,
-  type WorkflowMcpRequestContext,
-} from "../workflow/mcp-tools.js";
 import { WikiIngestTxManager } from "./ingest-tx.js";
 import { SharedWikiStore } from "./store.js";
 
@@ -491,16 +486,6 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
   return JSON.parse(text);
 }
 
-function decodeHeaderValue(raw: string | string[] | undefined): string | null {
-  const val = Array.isArray(raw) ? raw[0] : raw;
-  if (!val) return null;
-  try {
-    return decodeURIComponent(val);
-  } catch {
-    return val;
-  }
-}
-
 export class WikiMcpHttpHost {
   private server: Server | null = null;
   private currentPort = 0;
@@ -508,7 +493,6 @@ export class WikiMcpHttpHost {
   constructor(
     private readonly getStore: () => SharedWikiStore,
     private readonly callbacks?: WikiMcpCallbacks,
-    private readonly workflowDeps?: WorkflowMcpDeps,
   ) {}
 
   get port(): number {
@@ -517,10 +501,6 @@ export class WikiMcpHttpHost {
 
   get mcpUrl(): string {
     return `http://127.0.0.1:${this.currentPort}/mcp`;
-  }
-
-  get workflowMcpUrl(): string {
-    return `http://127.0.0.1:${this.currentPort}/workflow-mcp`;
   }
 
   async start(preferredPort: number): Promise<string> {
@@ -580,15 +560,13 @@ export class WikiMcpHttpHost {
           ok: true,
           wikiRoot: this.getStore().rootDir,
           mcpUrl: this.mcpUrl,
-          workflowMcpUrl: this.workflowDeps ? this.workflowMcpUrl : null,
         }),
       );
       return;
     }
 
     const isWikiEndpoint = urlPath === "/mcp";
-    const isWorkflowEndpoint = urlPath === "/workflow-mcp" && Boolean(this.workflowDeps);
-    if (!isWikiEndpoint && !isWorkflowEndpoint) {
+    if (!isWikiEndpoint) {
       res.statusCode = 404;
       res.end("Not Found");
       return;
@@ -601,16 +579,8 @@ export class WikiMcpHttpHost {
       return;
     }
 
-    const workflowCtx: WorkflowMcpRequestContext = {
-      callerCwd: decodeHeaderValue(req.headers["x-rsi-caller-cwd"]),
-      callerProvider: decodeHeaderValue(req.headers["x-rsi-caller-provider"]),
-      callerModel: decodeHeaderValue(req.headers["x-rsi-caller-model"]),
-    };
-
     const dispatch = (msg: JsonRpcRequest) =>
-      isWorkflowEndpoint && this.workflowDeps
-        ? handleWorkflowMcpRpcMessage(msg, this.workflowDeps, workflowCtx)
-        : handleWikiMcpRpcMessage(msg, this.getStore, this.callbacks);
+      handleWikiMcpRpcMessage(msg, this.getStore, this.callbacks);
 
     try {
       const body = await readJsonBody(req);

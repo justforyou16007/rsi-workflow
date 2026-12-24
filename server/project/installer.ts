@@ -3,10 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import type { ProjectInstallStatus } from "../../shared/types.js";
 import {
-  extractTaskPathFromClaudeMd,
   installGuide,
   RSI_CLAUDE_SIGNATURE,
-  upsertTaskPathInClaudeMd,
 } from "../templates/claude-md.js";
 import { atomicWriteFile, atomicWriteJson, expandHomePath, withAtomicLock } from "../wiki/lock.js";
 
@@ -57,11 +55,9 @@ export class ProjectInstaller {
     const hasDefaultBackup = await exists(defaultBackup);
 
     let installed = false;
-    let taskPathLine: string | null = null;
     if (hasClaudeMd) {
       const content = await readFile(claudePath, "utf8");
       installed = content.includes(RSI_CLAUDE_SIGNATURE);
-      taskPathLine = extractTaskPathFromClaudeMd(content);
     }
 
     const reg = await this.readRegistryUnlocked();
@@ -74,7 +70,6 @@ export class ProjectInstaller {
       hasClaudeMd,
       hasBackup: Boolean(backupPath && (await exists(backupPath))),
       backupPath: backupPath && (await exists(backupPath)) ? backupPath : null,
-      taskPathLine,
     };
   }
 
@@ -145,32 +140,4 @@ export class ProjectInstaller {
     });
   }
 
-  /**
-   * Updates the `task.md` location block in a role worktree's CLAUDE.md.
-   * If the main project root already has an installed RSI CLAUDE.md (even if not yet
-   * committed to git when the worktree branched off), carries that content over first
-   * so user-added Redline items are preserved inside the worktree too.
-   */
-  async updateWorktreeClaudeTaskPath(
-    worktreeDir: string,
-    taskFilePath: string,
-    projectRootPath?: string,
-  ): Promise<void> {
-    const claudePath = path.join(worktreeDir, "CLAUDE.md");
-    let existing: string | null = null;
-    if (await exists(claudePath)) {
-      existing = await readFile(claudePath, "utf8");
-    }
-    if ((!existing || !existing.includes(RSI_CLAUDE_SIGNATURE)) && projectRootPath) {
-      const rootClaudePath = path.join(projectRootPath, "CLAUDE.md");
-      if (await exists(rootClaudePath)) {
-        const rootContent = await readFile(rootClaudePath, "utf8");
-        if (rootContent.includes(RSI_CLAUDE_SIGNATURE)) {
-          existing = rootContent;
-        }
-      }
-    }
-    const updated = upsertTaskPathInClaudeMd(existing, taskFilePath);
-    await atomicWriteFile(claudePath, updated);
-  }
 }

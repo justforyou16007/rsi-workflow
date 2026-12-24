@@ -27,7 +27,7 @@ import * as git from "./git.js";
 
 interface Control {
   projectRootPath: string;
-  action: "start" | "status" | "pause" | "resume" | "save" | "scan";
+  action: "start" | "status" | "pause" | "resume" | "scan";
   goals?: string;
   branch?: string;
   testCommand?: string;
@@ -91,7 +91,30 @@ function issue(
   };
 }
 
-// Only a confirmed panel action authorizes a command. Never execute configuration read from the checkout.
+// A project file proposes the command; only a matching panel confirmation authorizes it.
+async function configuration(dir: string) {
+  const goals = await optional(join(dir, "goals.md"));
+  const raw = await optional(join(dir, "evolution.json"));
+  let branch = "",
+    testCommand = "",
+    configError: string | undefined;
+  try {
+    if (!raw)
+      throw new Error(
+        "请在项目主会话中确认演进方案，等待写入 .rsi/evolution.json"
+      );
+    const settings = z
+      .object({ branch: text, testCommand: text })
+      .strict()
+      .parse(JSON.parse(raw));
+    branch = settings.branch;
+    testCommand = settings.testCommand;
+    parseGoals(goals);
+  } catch (e) {
+    configError = "配置未就绪：" + describe(e);
+  }
+  return { goals, branch, testCommand, configError };
+}
 export class EvolutionService {
   private projects = new Map<string, Project>();
   constructor(private settings: () => Promise<RsiSettingsValues>) {}
@@ -185,7 +208,6 @@ class Project {
       });
   }
   async control(input: Control, paseo: ServerPaseoApi) {
-    const goalsFile = join(this.dir, "goals.md");
     const action = input.action;
     if (action !== "status")
       await withAtomicLock(this.dir, async () => {
@@ -194,21 +216,24 @@ class Project {
           await this.runtime();
           return;
         }
-        if (action === "save" || action === "start") {
-          parseGoals(input.goals ?? "");
-          if (action === "start") {
-            if (this.job || this.running)
-              throw new Error("已有任务，请恢复或等待本轮完成");
-            const branch = text.parse(input.branch);
-            const command = text.parse(input.testCommand);
-            await git.stable(this.root, branch);
-            await git.assertAvailable(this.root, branch);
-            this.branch = branch;
-            this.testCommand = command;
-          }
-          await atomicWriteFile(goalsFile, input.goals!);
-          if (action === "save") return;
+        if (action === "start") {
+          if (this.job || this.running)
+            throw new Error("已有任务，请恢复或等待本轮完成");
+          const cfg = await configuration(this.dir);
+          if (cfg.configError) throw new Error(cfg.configError);
+          if (
+            cfg.branch !== input.branch ||
+            cfg.testCommand !== input.testCommand ||
+            cfg.goals !== input.goals
+          )
+            throw new Error("配置已变化，请刷新后重新确认");
+          await git.stable(this.root, cfg.branch);
+          await git.assertAvailable(this.root, cfg.branch);
+          this.branch = cfg.branch;
+          this.testCommand = cfg.testCommand;
         }
+        if (action === "resume" && !this.job)
+          throw new Error("请重新确认配置后启动");
         if (!this.branch || !this.testCommand)
           throw new Error(
             "首次使用或插件重载后，请在面板重新确认分支及命令并启动"
@@ -225,13 +250,13 @@ class Project {
         await this.runtime();
         this.kick(paseo);
       });
-    const last = !this.branch
-      ? JSON.parse((await optional(join(this.dir, "runtime.json"))) || "{}")
-      : {};
+    const cfg = await configuration(this.dir);
+    const active = this.running || !!this.job;
     return {
-      branch: this.branch || String(last.branch ?? ""),
-      testCommand: this.testCommand || String(last.testCommand ?? ""),
-      goals: await optional(goalsFile),
+      ...cfg,
+      branch: active ? this.branch : cfg.branch,
+      testCommand: active ? this.testCommand : cfg.testCommand,
+      resumable: !this.running && !!this.job,
       running: this.running,
       activity: [...this.activity],
       issues: await list(this.dir),

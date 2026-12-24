@@ -4,11 +4,10 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ProjectInstaller } from "../server/project/installer.js";
 import {
-  extractTaskPathFromClaudeMd,
   RSI_CLAUDE_SIGNATURE,
 } from "../server/templates/claude-md.js";
 
-describe("ProjectInstaller CLAUDE.md backup & overwrite and task.md path updates", () => {
+describe("ProjectInstaller CLAUDE.md backup & overwrite", () => {
   let tmpDir: string;
   let stateDir: string;
   let projectDir: string;
@@ -43,13 +42,16 @@ describe("ProjectInstaller CLAUDE.md backup & overwrite and task.md path updates
     const installedContent = await readFile(path.join(projectDir, "CLAUDE.md"), "utf8");
     expect(installedContent).toContain(RSI_CLAUDE_SIGNATURE);
     expect(installedContent).toContain("## 元工作流");
+    expect(installedContent).toContain(".rsi/evolution.json");
+    expect(installedContent).toContain(".rsi/goals.md");
+    expect(installedContent).not.toMatch(/task\.md|rsi_launch_workflow|rsi_refresh_task/);
     expect(installedContent).toContain("## 角色工作约束");
     expect(installedContent).toContain("## 红线");
     expect(installedContent).toContain("除删除临时文件类的任何删除行为都必须用户授权");
     expect(installedContent).toContain("CLAUDE.md 中允许 agent 补充的仅红线行为部分");
   });
 
-  it("updates only task.md path in worktree CLAUDE.md while preserving user-added Redline items", async () => {
+  it("preserves custom redlines when reinstalling", async () => {
     const installer = new ProjectInstaller(stateDir);
     await installer.installToProject(projectDir);
 
@@ -62,11 +64,9 @@ describe("ProjectInstaller CLAUDE.md backup & overwrite and task.md path updates
       "utf8",
     );
 
-    const taskFile = path.join(projectDir, "task.md");
-    await installer.updateWorktreeClaudeTaskPath(projectDir, taskFile);
 
+    await installer.installToProject(projectDir);
     const updated = await readFile(claudePath, "utf8");
-    expect(extractTaskPathFromClaudeMd(updated)).toContain(taskFile);
     expect(updated).toContain("4. 严禁修改生产数据库配置文件。");
   });
 });

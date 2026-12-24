@@ -9,15 +9,6 @@ function isInternalWikiAgent(title: string | null | undefined): boolean {
   return INTERNAL_WIKI_AGENT_TITLES.has((title ?? "").trim().toLowerCase());
 }
 
-function isNonMainRoleTitle(title: string | null | undefined): boolean {
-  const normalized = (title ?? "").trim().toLowerCase();
-  return (
-    normalized.startsWith("rsi:") ||
-    normalized === "worker" ||
-    normalized === "verifier" ||
-    INTERNAL_WIKI_AGENT_TITLES.has(normalized)
-  );
-}
 
 export function registerLifecycleHooks(
   server: PluginServerContext,
@@ -32,7 +23,7 @@ export function registerLifecycleHooks(
     deps.onCapturePaseo(ctx.paseo);
 
     // Internal Wiki agents (query / ingest / organize) operate directly on isolated
-    // snapshot directories and MUST NOT receive recursive llm-wiki or rsi-workflow MCPs.
+    // snapshot directories and MUST NOT receive recursive llm-wiki MCPs.
     if (isInternalWikiAgent(request.config.title)) {
       return request;
     }
@@ -50,26 +41,6 @@ export function registerLifecycleHooks(
         alwaysLoad: true,
       },
     } as NonNullable<typeof request.config.mcpServers>;
-
-    // Inject `rsi-workflow` orchestration MCP ONLY into main sessions.
-    if (!isNonMainRoleTitle(request.config.title)) {
-      const headers: Record<string, string> = {};
-      if (request.config.cwd) {
-        headers["X-RSI-Caller-Cwd"] = encodeURIComponent(request.config.cwd);
-      }
-      if (request.config.provider) {
-        headers["X-RSI-Caller-Provider"] = encodeURIComponent(request.config.provider);
-      }
-      if (request.config.model) {
-        headers["X-RSI-Caller-Model"] = encodeURIComponent(request.config.model);
-      }
-      nextMcpServers["rsi-workflow"] = {
-        type: "http" as const,
-        url: deps.mcpHost.workflowMcpUrl,
-        headers,
-        alwaysLoad: true,
-      };
-    }
 
     return {
       ...request,
