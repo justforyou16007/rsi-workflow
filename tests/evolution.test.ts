@@ -37,6 +37,19 @@ describe("项目演进", () => {
           verifierProviderOverride: "claude",
         })
       );
+      // Neither sibling can finish until both have started in distinct worktrees.
+      const pair = () => {
+        const dirs = new Set<string>();
+        return async (cwd: string) => {
+          dirs.add(cwd);
+          await vi.waitFor(() => expect(dirs.size).toBe(2), {
+            timeout: 3000,
+            interval: 10,
+          });
+        };
+      };
+      const plansTogether = pair(),
+        checksTogether = pair();
       const scans: string[] = [];
       let checked = "";
       let scheduled = 0;
@@ -74,7 +87,10 @@ describe("项目演进", () => {
                     publish: ++scheduled === 1,
                     reason: "审核",
                     consumer: "general",
-                    verifiers: ["general"],
+                    verifiers:
+                      scenario === "no gain"
+                        ? ["general", "other"]
+                        : ["general"],
                   };
                   break;
                 case "consumers":
@@ -85,6 +101,7 @@ describe("项目演进", () => {
                     };
                     break;
                   }
+                  await plansTogether(cwd);
                   if (prompt.includes("本次方案：增大缓存")) {
                     reply = { submitted: false, evidence: "增大缓存无效" };
                     break;
@@ -95,6 +112,7 @@ describe("项目演进", () => {
                   break;
                 case "verifiers":
                   if (prompt.includes("独立验证候选")) {
+                    if (scenario === "no gain") await checksTogether(cwd);
                     if (scenario === "improved")
                       await service.control(
                         { action: "pause", projectRootPath: root },
@@ -140,6 +158,12 @@ describe("项目演进", () => {
         git(root, "branch", "evolution");
         const initial = git(root, "rev-parse", "main");
         mkdirSync(join(root, ".rsi"));
+        if (scenario === "no gain") {
+          const dir = join(root, ".rsi/roles/verifiers");
+          mkdirSync(dir, { recursive: true });
+          for (const name of ["general", "other"])
+            writeFileSync(join(dir, name + ".md"), name);
+        }
         writeFileSync(join(root, ".rsi/goals.md"), "## G001 [P1] 吞吐量 1000");
         writeFileSync(
           join(root, ".rsi/evolution.json"),

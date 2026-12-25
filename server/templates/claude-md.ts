@@ -1,3 +1,5 @@
+const parallelRule =
+  "所有可以并行的部分都必须并行，严禁将无依赖的任务串行处理。先识别真实的输入依赖、共享写入冲突和授权边界；独立检索、取证、方案实验和验证应同时派发，不逐个等待。仅依赖前序结果或必须互斥的操作按顺序执行，遵守并发上限，名额不足时排队，不得绕过限制。";
 export const RSI_CLAUDE_SIGNATURE = "# rsi workflow指南";
 
 export function renderRsiClaudeMd(): string {
@@ -5,6 +7,7 @@ export function renderRsiClaudeMd(): string {
     RSI_CLAUDE_SIGNATURE,
     "",
     "## 元工作流",
+    parallelRule,
     "CLAUDE.md 规定所有 Agent 怎么工作；.rsi/goals.md 是项目演进方向和优先级的唯一来源；.rsi/roles/<角色族>/<名称>.md 只描述专业能力和职责。角色和任务指令不得覆盖红线。",
     "执行前由项目 subagent 用 llm-wiki 的 wiki_list_index、wiki_query 定位卡片，使用 wiki_get_card、wiki_get_concept、wiki_get_skill 沿关系追溯做法、效果、证据和技能。未命中时在授权范围内查阅公开资料。独立且可验证的任务交给 subagent；工具不可用时说明限制，不伪造结果。",
     "核对稳定版本、历史尝试和对应证据，区分观测与假设。记录复现条件、命令、结果及有效和无效动作。触及红线时停止相关操作并记录所需授权。",
@@ -51,10 +54,13 @@ export function evolutionGuide(source: string) {
       source.includes("阻塞升级与红线授权"));
   const shared = legacy ? defaults : source;
   const rules = section(source, "红线");
+  const workflow = ["元工作流", "角色工作约束"]
+    .map((title) => section(shared, title) || section(defaults, title))
+    .join("\n\n");
   return {
-    workflow: ["元工作流", "角色工作约束"]
-      .map((title) => section(shared, title) || section(defaults, title))
-      .join("\n\n"),
+    workflow: workflow.includes(parallelRule)
+      ? workflow
+      : `${parallelRule}\n\n${workflow}`,
     rules: rules || section(defaults, "红线"),
   };
 }

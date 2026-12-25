@@ -1,6 +1,6 @@
 {
   "name": "rsi-workflow",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "private": true,
   "type": "module",
   "description": "Paseo plugin for RSI Workflow (Goal-driven project evolution) with a shared atomic LLM Wiki MCP server",

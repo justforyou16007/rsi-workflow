@@ -1,3 +1,5 @@
+import { agents, parallel } from "./concurrency.js";
+import type { Family } from "./actors.js";
 import { list, save, issue, link, type Issue } from "./issues.js";
 import { requestRole } from "./reviews.js";
 import { exec } from "node:child_process";
@@ -102,6 +104,7 @@ class Project {
     this.running = false;
     this.disposed = true;
     this.wake?.();
+    agents.drain();
   }
   private async ready() {
     while (!this.running && !this.disposed)
@@ -193,6 +196,7 @@ class Project {
         this.running = true;
         this.wake?.();
         this.wake = undefined;
+        agents.drain();
         await this.runtime();
         this.kick(paseo);
       });
@@ -211,6 +215,20 @@ class Project {
   }
   private head() {
     return git.stable(this.root, this.branch);
+  }
+  private async roleTree<T>(
+    family: Family,
+    base: string,
+    label: string,
+    fn: (cwd: string) => Promise<T>,
+    branch?: string,
+    isolated = false
+  ) {
+    return agents.run(
+      family,
+      () => this.tree(base, label, fn, branch, isolated),
+      () => this.running || this.disposed
+    );
   }
   private async tree<T>(
     base: string,
@@ -249,45 +267,55 @@ class Project {
       .filter((i) => !i.review)
       .map((i) => `${i.id} ${i.closed ? "CLOSED" : "OPEN"} ${i.title}`)
       .join("\n");
-    for (const name of Object.keys(this.actors.roles.producers))
-      await this.tree(
-        base,
-        `生产 ${name}`,
-        async (cwd) => {
-          const { value, file } = await this.actors.ask(
-            "producers",
-            name,
-            cwd,
-            `只针对稳定版本 ${base} 与目标的真实差距生产问题；只为收集证据开展实验，不修改分支。引用目标原文、实测差距、复现方法，不将假设当事实。不要重复已有问题，无发现返回 []。\n${goals}\n已有：${history}`,
-            z.array(finding),
-            '[{"goal":"G001","title":"问题标题","problem":"目标原文、差距及验证方式","evidence":"报告"}]'
-          );
-          await git.assertTested(cwd, base);
-          for (const item of value) {
-            const p = priorities.get(item.goal);
-            if (p === undefined) throw new Error(`目标不存在：${item.goal}`);
-            if (
-              (await list(this.dir)).some(
-                (i) =>
-                  !i.closed && i.goal === item.goal && i.title === item.title
-              )
-            )
-              continue;
-            const source = issue(
-              item.title,
-              item.goal,
-              p,
-              `稳定版本 ${base}\n\n## 生产依据\n${goals}\n\n${
-                item.problem
-              }\n\n${item.evidence} ${link(file)}\n\n## 本轮尝试\n`
+    const reports = await parallel(
+      Object.keys(this.actors.roles.producers),
+      async (name) =>
+        this.roleTree(
+          "producers",
+          base,
+          `生产 ${name}`,
+          async (cwd) => {
+            const { value, file } = await this.actors.ask(
+              "producers",
+              name,
+              cwd,
+              `只针对稳定版本 ${base} 与目标的真实差距生产问题；只为收集证据开展实验，不修改分支。引用目标原文、实测差距、复现方法，不将假设当事实。不要重复已有问题，无发现返回 []。\n${goals}\n已有：${history}`,
+              z.array(finding),
+              '[{"goal":"G001","title":"问题标题","problem":"目标原文、差距及验证方式","evidence":"报告"}]'
             );
-            await save(this.dir, source);
-            await requestRole(this.dir, source, item, file);
-          }
-        },
-        undefined,
-        true
-      );
+            await git.assertTested(cwd, base);
+            return { value, file };
+          },
+          undefined,
+          true
+        )
+    );
+    // Commit findings in role order so concurrent producers cannot publish duplicates.
+    const open = (await list(this.dir)).filter((i) => !i.closed && !i.review);
+    for (const { value, file } of reports) {
+      for (const item of value) {
+        const p = priorities.get(item.goal);
+        if (p === undefined) throw new Error(`目标不存在：${item.goal}`);
+        const existing = open.find(
+          (i) => i.goal === item.goal && i.title === item.title
+        );
+        if (existing) {
+          await requestRole(this.dir, existing, item, file);
+          continue;
+        }
+        const source = issue(
+          item.title,
+          item.goal,
+          p,
+          `稳定版本 ${base}\n\n## 生产依据\n${goals}\n\n${item.problem}\n\n${
+            item.evidence
+          } ${link(file)}\n\n## 本轮尝试\n`
+        );
+        open.push(source);
+        await save(this.dir, source);
+        await requestRole(this.dir, source, item, file);
+      }
+    }
   }
   private async loop() {
     while (true) {
@@ -323,25 +351,30 @@ class Project {
         await this.runtime();
         return;
       }
-      const occupied = new Set<string>();
-      const batch = [];
-      for (const item of pending) {
-        const base = await this.head();
+      // Each issue has one owner. Independent issues, including those routed
+      // to the same specialty, use separate checkouts and agent sessions.
+      const base = await this.head();
+      let mergeTail = Promise.resolve();
+      await parallel(pending, async (item) => {
         const roles = this.actors.roles;
         const schedulers = Object.keys(roles.schedulers);
-        const decision = await this.tree(base, `调度 ${item.id}`, (cwd) =>
-          this.actors.ask(
-            "schedulers",
-            schedulers[item.created % schedulers.length],
-            cwd,
-            `核查证据和目标关联，去重、分类。若无新的可行方向、没有证据或重复则不发布，保留 OPEN；否则选一个消费者和至少一个验证者（使用文件名不含扩展名）。消费者 ${JSON.stringify(
-              roles.consumers
-            )}，验证者 ${JSON.stringify(roles.verifiers)}。已知问题：${all
-              .map((i) => i.id + " " + i.title)
-              .join("\n")}\n${item.markdown}`,
-            route,
-            '{"publish":true,"reason":"判断依据","consumer":"general","verifiers":["general"]}'
-          )
+        const decision = await this.roleTree(
+          "schedulers",
+          base,
+          `调度 ${item.id}`,
+          (cwd) =>
+            this.actors.ask(
+              "schedulers",
+              schedulers[item.created % schedulers.length],
+              cwd,
+              `核查证据和目标关联，去重、分类。若无新的可行方向、没有证据或重复则不发布，保留 OPEN；否则选一个消费者和至少一个验证者（使用文件名不含扩展名）。消费者 ${JSON.stringify(
+                roles.consumers
+              )}，验证者 ${JSON.stringify(roles.verifiers)}。已知问题：${all
+                .map((i) => i.id + " " + i.title)
+                .join("\n")}\n${item.markdown}`,
+              route,
+              '{"publish":true,"reason":"判断依据","consumer":"general","verifiers":["general"]}'
+            )
         );
         const { publish, reason, consumer, verifiers } = decision.value;
         const missing = await requestRole(
@@ -354,7 +387,7 @@ class Project {
           item.markdown += `\n\n暂不派发：${reason} ${link(decision.file)}`;
           await save(this.dir, item);
           this.skipped.add(item.id);
-          continue;
+          return;
         }
         if (
           !roles.consumers[consumer] ||
@@ -366,60 +399,44 @@ class Project {
             decision.file
           )}`;
           await save(this.dir, item);
-          continue;
+          return;
         }
-        if (occupied.has(consumer)) continue;
-        occupied.add(consumer);
-        batch.push({
-          item,
-          consumer,
-          verifiers: [...new Set(verifiers)],
-          base,
-        });
-        if (occupied.size === Object.keys(roles.consumers).length) break;
-      }
-      // One owner per domain; only the integration step can move the stable ref.
-      const results = await Promise.allSettled(
-        batch.map(({ item, consumer, base }) =>
-          this.prepare(item, consumer, base)
-        )
-      );
-      for (const [index, result] of results.entries()) {
-        if (result.status === "rejected") throw result.reason;
-        const { item, verifiers } = batch[index];
-        for (const tip of result.value) {
-          if (
-            (await list(this.dir)).some(
-              (i) => !i.closed && i.review?.sources.includes(item.id)
-            )
-          )
-            break;
-          await this.integrate(item, tip, verifiers);
-        }
-        if (
+        const names = [...new Set(verifiers)];
+        const tips = await this.prepare(item, consumer, await this.head());
+        const blockedNow = async () =>
           (await list(this.dir)).some(
             (i) => !i.closed && i.review?.sources.includes(item.id)
-          )
-        )
-          continue;
-        await this.close(item, verifiers[0]);
-      }
+          );
+        for (const tip of tips) {
+          // Integration depends on the previous promotion. Do not hold a
+          // consumer slot while waiting for the branch or verifier slots.
+          mergeTail = mergeTail.then(async () => {
+            if (!(await blockedNow())) await this.integrate(item, tip, names);
+          });
+          await mergeTail;
+        }
+        if (!(await blockedNow())) await this.close(item, names[0]);
+      });
     }
   }
   private async prepare(item: Issue, name: string, base: string) {
-    const plans = await this.tree(base, `分析 ${item.id}`, (cwd) =>
-      this.actors.ask(
-        "consumers",
-        name,
-        cwd,
-        `在 ${base} 复现问题，阅读历史和 Wiki。给出一至三个不同的具体方案，不再存在或没有新思路则返回空列表；本轮仅分析。\n${item.markdown}`,
-        z.object({
-          roleNeed: roleNeed.optional(),
-          plans: z.array(text).max(3),
-          evidence: text,
-        }),
-        '{"plans":["方案"],"evidence":"复现报告"}'
-      )
+    const plans = await this.roleTree(
+      "consumers",
+      base,
+      `分析 ${item.id}`,
+      (cwd) =>
+        this.actors.ask(
+          "consumers",
+          name,
+          cwd,
+          `在 ${base} 复现问题，阅读历史和 Wiki。给出一至三个不同的具体方案，不再存在或没有新思路则返回空列表；本轮仅分析。\n${item.markdown}`,
+          z.object({
+            roleNeed: roleNeed.optional(),
+            plans: z.array(text).max(3),
+            evidence: text,
+          }),
+          '{"plans":["方案"],"evidence":"复现报告"}'
+        )
     );
     item.markdown += `\n\n## ${name} 复核 ${base}\n${
       plans.value.evidence
@@ -427,9 +444,10 @@ class Project {
     await save(this.dir, item);
     const tips: string[] = [];
     if (await requestRole(this.dir, item, plans.value, plans.file)) return tips;
-    for (const plan of plans.value.plans) {
+    const attempts = await parallel(plans.value.plans, async (plan) => {
       const branch = `rsi/${item.id}/${randomUUID()}`;
-      await this.tree(
+      return this.roleTree(
+        "consumers",
         base,
         `实施 ${item.id} ${name}`,
         async (cwd) => {
@@ -455,17 +473,20 @@ class Project {
             !missing && report.value.submitted
               ? await git.delivery(cwd, base, branch)
               : null;
-          if (tip && tip !== base) tips.push(tip);
-          item.markdown += `\n\n### ${plan} · ${branch}\n${
-            report.value.evidence
-          } ${link(report.file)}\n交付：${
-            tip && tip !== base ? tip : "未交付，未产生稳定增益"
-          }`;
-          await save(this.dir, item);
+          return { plan, branch, tip, report };
         },
         branch
       );
+    });
+    for (const { plan, branch, tip, report } of attempts) {
+      if (tip && tip !== base) tips.push(tip);
+      item.markdown += `\n\n### ${plan} · ${branch}\n${
+        report.value.evidence
+      } ${link(report.file)}\n交付：${
+        tip && tip !== base ? tip : "未交付，未产生稳定增益"
+      }`;
     }
+    await save(this.dir, item);
     return tips;
   }
   private async integrate(item: Issue, tip: string, names: string[]) {
@@ -479,8 +500,9 @@ class Project {
       return;
     }
     if (next === base) return;
-    for (const name of names) {
-      const check = await this.tree(
+    const checks = await parallel(names, async (name) => {
+      const check = await this.roleTree(
+        "verifiers",
         next,
         `独立验证 ${name} ${item.id}`,
         async (cwd) => {
@@ -496,6 +518,10 @@ class Project {
           return report;
         }
       );
+      return { name, check };
+    });
+    let accepted = true;
+    for (const { name, check } of checks) {
       const missing = await requestRole(
         this.dir,
         item,
@@ -507,9 +533,10 @@ class Project {
       item.markdown += `\n\n${name} 验证 ${tip} → ${next} 对比 ${base}：${
         ok ? "有效" : "无效或违反约束"
       } ${check.value.evidence} ${link(check.file)}`;
-      await save(this.dir, item);
-      if (!ok) return;
+      if (!ok) accepted = false;
     }
+    await save(this.dir, item);
+    if (!accepted) return;
     const passed = await this.tree(next, `集成 ${item.id}`, async (cwd) => {
       const file = join(this.dir, "evidence", `${randomUUID()}.log`);
       let output: string;
@@ -547,15 +574,19 @@ class Project {
   }
   private async close(item: Issue, name: string) {
     const base = await this.head();
-    const report = await this.tree(base, `总结 ${item.id}`, (cwd) =>
-      this.actors.ask(
-        "verifiers",
-        name,
-        cwd,
-        `根据当前稳定版本 ${base} 判断该问题是否完全解决，不是要求最终用户目标达标。未完全解决（包括所有方案失败）必须写明剩余问题；只有确认问题消失可返回空 remaining。总结每个动作、有效及无效结果、证据。可复用经验通过项目 subagent 使用 llm-wiki 的 wiki_begin_ingest → wiki_commit_ingest 归档（authorRole verifier）。\n${item.markdown}`,
-        conclusion,
-        '{"remaining":"剩余问题或空字符串","evidence":"结论及依据"}'
-      )
+    const report = await this.roleTree(
+      "verifiers",
+      base,
+      `总结 ${item.id}`,
+      (cwd) =>
+        this.actors.ask(
+          "verifiers",
+          name,
+          cwd,
+          `根据当前稳定版本 ${base} 判断该问题是否完全解决，不是要求最终用户目标达标。未完全解决（包括所有方案失败）必须写明剩余问题；只有确认问题消失可返回空 remaining。总结每个动作、有效及无效结果、证据。可复用经验通过项目 subagent 使用 llm-wiki 的 wiki_begin_ingest → wiki_commit_ingest 归档（authorRole verifier）。\n${item.markdown}`,
+          conclusion,
+          '{"remaining":"剩余问题或空字符串","evidence":"结论及依据"}'
+        )
     );
     if (await requestRole(this.dir, item, report.value, report.file)) {
       this.skipped.add(item.id);
