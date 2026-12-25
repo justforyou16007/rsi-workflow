@@ -7,7 +7,7 @@
 ## 第一次使用
 
 1. **准备环境。** 使用 Paseo 0.20.0 或更高版本、可用的 Agent Provider 和可信 Git 仓库。配置 Git 提交身份，确认 Git 支持 `git merge-tree --write-tree`。建议用独立分支试运行。
-2. **安装插件。** 下载 Release 附件 `rsi-workflow-0.1.3.tgz` 并解压。在 Paseo 的 **Settings → Plugins** 启用插件，添加包含 `paseo-plugin.json` 的目录（通常是解压后的 `package/`），不要选外层目录。日常操作不需要 Paseo CLI。
+2. **安装插件。** 下载 Release 附件 `rsi-workflow-0.1.4.tgz` 并解压。在 Paseo 的 **Settings → Plugins** 启用插件，添加包含 `paseo-plugin.json` 的目录（通常是解压后的 `package/`），不要选外层目录。日常操作不需要 Paseo CLI。
 3. **安装项目指南。** 打开 **RSI Workflow → 项目安装**，或在目标工作区打开 **RSI 面板**。安装会先备份已有 `CLAUDE.md`，再覆盖正文并保留 `## 红线` 章节。核对备份中的其他项目规则后，新建主会话。升级已有项目时也请检查指南是否需要重新安装。
 4. **通过对话配置。** 例如：
 

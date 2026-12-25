@@ -36,7 +36,7 @@ flowchart TD
 | 入口或模块 | 职责 |
 | --- | --- |
 | `index.client.tsx`、`client/panel/`、`client/surface/` | 注册 Paseo 入口，展示配置、活动、问题和审核卡片。 |
-| `shared/rpc.ts`、`index.server.ts` | 定义并处理面板请求。`evolution.control` 控制运行，`evolution.reviewRole` 处理角色讨论和批准。 |
+| `shared/rpc.ts`、`index.server.ts` | 定义并处理面板请求。`evolution.control` 控制运行，`evolution.review_role` 处理角色讨论和批准。 |
 | `server/evolution/service.ts` | 为每个项目安排扫描、并行消费和验证、串行合入和问题派生。长任务在后台执行，不要求面板一直打开。 |
 | `server/evolution/actors.ts` | 读取角色定义、构造会话指令、启动后台角色、校验返回结构并保存报告。 |
 | `server/evolution/issues.ts`、`reviews.ts` | 保存普通 Issue 与角色需求，管理审核会话、草稿和本机模板。 |

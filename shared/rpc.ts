@@ -136,7 +136,7 @@ export const triggerWikiOrganize = defineRpc({
 });
 
 export const reviewRole = defineRpc({
-  name: "evolution.reviewRole",
+  name: "evolution.review_role",
   input: z.object({
     projectRootPath: z.string().min(1),
     action: z.enum(["list", "open", "preview", "approve", "dismiss"]),
