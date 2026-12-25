@@ -40,6 +40,7 @@ export const controlEvolution = defineRpc({
   name: "evolution.control",
   input: z.object({
     projectRootPath: z.string(),
+    workspaceId: z.string().min(1).optional(),
     action: z.enum(["status", "start", "pause", "resume", "scan"]),
     branch: z.string().optional(),
     goals: z.string().optional(),
@@ -139,6 +140,7 @@ export const reviewRole = defineRpc({
   name: "evolution.review_role",
   input: z.object({
     projectRootPath: z.string().min(1),
+    workspaceId: z.string().min(1).optional(),
     action: z.enum(["list", "open", "preview", "approve", "dismiss"]),
     id: z.string().optional(),
     draft: z.string().optional(),

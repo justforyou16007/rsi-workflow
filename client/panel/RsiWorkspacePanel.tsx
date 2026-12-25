@@ -62,8 +62,8 @@ export function RsiWorkspacePanel({
           }
         }}
       />
-      <RoleCards key={"roles:"+root} root={root} theme={theme} navigation={navigation}/>
-      <EvolutionControls key={root} projectRootPath={root} theme={theme} />
+      <RoleCards workspaceId={workspaceId} key={"roles:"+root} root={root} theme={theme} navigation={navigation}/>
+      <EvolutionControls workspaceId={workspaceId} key={root} projectRootPath={root} theme={theme} />
     </ScrollView>
   );
 }

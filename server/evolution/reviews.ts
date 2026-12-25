@@ -2,7 +2,7 @@ import { homedir } from "node:os";
 import { join, isAbsolute } from "node:path";
 import { mkdir, realpath, readdir, writeFile, lstat } from "node:fs/promises";
 import { withAtomicLock } from "../wiki/lock.js";
-import { resolveRoleProvider } from "../workflow/provider-resolver.js";
+import { mainSessionProvider } from "../workflow/provider-resolver.js";
 import type { ServerPaseoApi } from "../paseo-types.js";
 import { optional, roleNeed } from "./actors.js";
 import { issue, link, list, save, type Issue } from "./issues.js";
@@ -50,6 +50,7 @@ export async function requestRole(
 
 interface Input {
   projectRootPath: string;
+  workspaceId?: string;
   action: "list" | "open" | "preview" | "approve" | "dismiss";
   id?: string;
   draft?: string;
@@ -102,11 +103,8 @@ export class RoleReviews {
         const match = candidates.includes(r.name + ".md")
           ? await optional(join(folder, r.name + ".md"))
           : "";
-        const provider = await resolveRoleProvider(paseo, {
-          mainProvider: null,
-          mainModel: null,
-          settingsOverride: providerOverride,
-        });
+        const provider = providerOverride.trim() ||
+          await mainSessionProvider(paseo, root, input.workspaceId);
         const agent = await paseo.agents.create({
           cwd: root,
           title: `RSI 角色审核 · ${r.name}`,

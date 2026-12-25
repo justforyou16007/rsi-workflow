@@ -25,9 +25,11 @@ type EvolutionStatus = {
 type EvolutionAction = "status" | "start" | "pause" | "resume" | "scan";
 
 export function EvolutionControls({
+  workspaceId,
   projectRootPath,
   theme,
 }: {
+  workspaceId: string;
   projectRootPath: string;
   theme: PluginTheme;
 }) {
@@ -63,6 +65,7 @@ export function EvolutionControls({
     try {
       const result = await callEvolution({
         projectRootPath,
+        workspaceId,
         action,
         ...(action === "start" && status
           ? {

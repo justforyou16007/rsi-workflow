@@ -1,7 +1,7 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { z } from "zod";
 import { Actors, loadRoles, type Family } from "../server/evolution/actors.js";
 import {
@@ -16,9 +16,15 @@ it("reads current project guidance for every family even outside the project che
   const root = await mkdtemp(join(tmpdir(), "rsi-guide-"));
   const dir = join(root, ".rsi");
   const prompts: string[] = [];
+  const list = vi.fn(async () => ({
+    entries: [{ agent: { cwd: root, provider: "claude", model: "proxy/main" } }],
+    pageInfo: { nextCursor: null },
+  }));
   const paseo = {
     agents: {
-      create: async ({ config }: { config: { systemPrompt: string } }) => {
+      list,
+      create: async ({ config }: { config: { systemPrompt: string; provider: string } }) => {
+        expect(config.provider).toBe("claude/proxy/main");
         prompts.push(config.systemPrompt);
         return {
           run: async () => ({ status: "idle", lastMessage: "true" }),
@@ -32,8 +38,7 @@ it("reads current project guidance for every family even outside the project che
     const actors = new Actors(
       paseo,
       rsiSettingsSchema.parse({
-        evolutionProviderOverride: "claude",
-        verifierProviderOverride: "claude",
+        evolutionProviderOverride: "  ",
       }),
       roles,
       dir,
@@ -62,6 +67,7 @@ it("reads current project guidance for every family even outside the project che
         expect(prompt).toContain(rule);
       expect(prompt).not.toContain("主会话专用");
     }
+    expect(list).toHaveBeenCalledTimes(1);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

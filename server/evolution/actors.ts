@@ -7,7 +7,7 @@ import type { ServerPaseoApi } from "../paseo-types.js";
 import type { RsiSettingsValues } from "../../shared/settings.js";
 import {
   resolveAutoModeId,
-  resolveRoleProvider,
+  mainSessionProvider,
 } from "../workflow/provider-resolver.js";
 import { atomicWriteFile } from "../wiki/lock.js";
 
@@ -96,12 +96,14 @@ export async function optional(file: string) {
   }
 }
 export class Actors {
+  private inherited?: Promise<string>;
   constructor(
     private paseo: ServerPaseoApi,
     private settings: RsiSettingsValues,
     public roles: Roles,
     private dir: string,
-    private check: () => Promise<void>
+    private check: () => Promise<void>,
+    private workspaceId?: string
   ) {}
   async ask<T>(
     family: Family,
@@ -113,14 +115,11 @@ export class Actors {
   ) {
     const role = this.roles[family][name];
     if (!role) throw new Error(`未配置角色 ${family}/${name}`);
-    const provider = await resolveRoleProvider(this.paseo, {
-      mainProvider: null,
-      mainModel: null,
-      settingsOverride:
-        family === "verifiers"
-          ? this.settings.verifierProviderOverride
-          : this.settings.evolutionProviderOverride,
-    });
+    const override = family === "verifiers"
+      ? this.settings.verifierProviderOverride
+      : this.settings.evolutionProviderOverride;
+    const provider = override.trim() || await (this.inherited ??=
+      mainSessionProvider(this.paseo, join(this.dir, ".."), this.workspaceId));
     const modeId = await resolveAutoModeId(this.paseo, provider, cwd);
     const title = `rsi:${family}/${name}`;
     await this.check();

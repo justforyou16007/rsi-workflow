@@ -8,9 +8,10 @@ import { reviewRole } from "../../shared/rpc.js";
 import { RsiButton, RsiCard, RsiInput } from "../components/common.js";
 
 type Props = Pick<PluginWorkspacePanelProps, "theme" | "navigation"> & {
+  workspaceId?: string;
   root: string;
 };
-export function RoleCards({ root, theme, navigation }: Props) {
+export function RoleCards({ workspaceId, root, theme, navigation }: Props) {
   const call = useRpc(reviewRole);
   type Result = Awaited<ReturnType<typeof call>>;
   type Card = NonNullable<Result["cards"]>[number];
@@ -50,6 +51,7 @@ export function RoleCards({ root, theme, navigation }: Props) {
       const res = await call({
         projectRootPath: root,
         id: card.id,
+        workspaceId,
         action,
         ...(action === "approve"
           ? { draft: preview?.draft, name: preview?.name, install }

@@ -32,6 +32,7 @@ import * as git from "./git.js";
 
 interface Control {
   projectRootPath: string;
+  workspaceId?: string;
   action: "start" | "status" | "pause" | "resume" | "scan";
   goals?: string;
   branch?: string;
@@ -83,6 +84,7 @@ export class EvolutionService {
 }
 class Project {
   readonly dir: string;
+  private workspaceId?: string;
   private branch = "";
   private testCommand = "";
   private running = false;
@@ -137,7 +139,8 @@ class Project {
           await this.settings(),
           await loadRoles(this.dir),
           this.dir,
-          () => this.ready()
+          () => this.ready(),
+          this.workspaceId
         );
         await this.loop();
       },
@@ -178,6 +181,7 @@ class Project {
             throw new Error("配置已变化，请刷新后重新确认");
           await git.stable(this.root, cfg.branch);
           await git.assertAvailable(this.root, cfg.branch);
+          this.workspaceId = input.workspaceId;
           this.branch = cfg.branch;
           this.testCommand = cfg.testCommand;
         }

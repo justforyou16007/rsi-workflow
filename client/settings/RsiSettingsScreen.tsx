@@ -150,18 +150,18 @@ export function RsiSettingsScreen({ theme }: PluginSurfaceProps) {
       <SettingsSection title="演进角色与整理模型">
         <SettingsCard>
           <SettingsInput
-            label="生产者、调度者和消费者 默认模型覆盖（可选）"
-            hint="格式 provider/model；留空则自动检测可用模型"
+            label="生产者、调度者、消费者和角色审核 默认模型覆盖（可选）"
+            hint="格式 provider/model；留空继承当前工作区主会话的模型"
             initialValue={values.evolutionProviderOverride}
             onChangeText={(text) => updateField("evolutionProviderOverride", text)}
-            placeholder="留空 = 自动检测"
+            placeholder="留空 = 继承主会话"
           />
           <SettingsInput
             label="验证者 默认模型覆盖（可选）"
-            hint="格式 provider/model；留空则自动检测可用模型"
+            hint="格式 provider/model；留空继承当前工作区主会话的模型"
             initialValue={values.verifierProviderOverride}
             onChangeText={(text) => updateField("verifierProviderOverride", text)}
-            placeholder="留空 = 自动检测"
+            placeholder="留空 = 继承主会话"
           />
           <SettingsInput
             label="Wiki 整理会话模型覆盖（可选）"

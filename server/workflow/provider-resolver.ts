@@ -1,22 +1,44 @@
+import { resolve } from "node:path";
 import type { ServerPaseoApi } from "../paseo-types.js";
 
-export interface ProviderResolveInput {
-  mainProvider: string | null;
-  mainModel: string | null;
-  roleOverride?: string;
-  settingsOverride?: string;
-}
-
-export function formatProviderSpec(
-  provider: string | null,
-  model: string | null
-): string | null {
-  const p = provider?.trim();
-  if (!p) return null;
-  const m = model?.trim();
-  if (!m) return p;
-  if (p.includes("/")) return p;
-  return `${p}/${m}`;
+// Workspace panels don't identify a selected chat. Prefer the last user message,
+// not updatedAt: a late assistant response shouldn't switch the main session.
+export async function mainSessionProvider(
+  paseo: ServerPaseoApi,
+  root: string,
+  workspaceId?: string
+): Promise<string> {
+  let latest = -Infinity;
+  let spec: string | undefined;
+  let cursor: string | undefined;
+  do {
+    const page = await paseo.agents.list({ page: { limit: 100, cursor } });
+    for (const { agent, project } of page.entries) {
+      if (
+        agent.archivedAt || agent.background || agent.internal ||
+        agent.labels?.rsiRole || /^(rsi:|RSI 角色审核|wiki-organizer)/i.test(agent.title ?? "")
+      ) continue;
+      if (workspaceId && agent.workspaceId) {
+        if (agent.workspaceId !== workspaceId) continue;
+      } else {
+        const checkout = project?.checkout;
+        const dir = checkout?.isGit ? checkout.worktreeRoot : agent.cwd;
+        if (resolve(dir) !== root) continue;
+      }
+      // Never prefer a newly created empty chat over an actual conversation.
+      const time = agent.lastUserMessageAt ? Date.parse(agent.lastUserMessageAt) : 0;
+      if (time > latest) {
+        latest = time;
+        const model = agent.model?.trim();
+        spec = model && agent.provider ? `${agent.provider}/${model}` : undefined;
+      }
+    }
+    cursor = page.pageInfo.nextCursor ?? undefined;
+  } while (cursor);
+  if (!spec) throw new Error(
+    "无法读取主会话模型，请在当前工作区的主会话选择模型并发送消息，或在 RSI 设置中指定 provider/model。"
+  );
+  return spec;
 }
 
 export function extractProviderName(providerSpec: string): string {
@@ -82,36 +104,4 @@ export async function resolveAutoModeId(
     return "auto";
   }
   return undefined;
-}
-
-export async function resolveRoleProvider(
-  paseo: ServerPaseoApi,
-  input: ProviderResolveInput
-): Promise<string> {
-  const directOverride = input.roleOverride?.trim();
-  if (directOverride) return directOverride;
-
-  const settingsOverride = input.settingsOverride?.trim();
-  if (settingsOverride) return settingsOverride;
-
-  const inherited = formatProviderSpec(input.mainProvider, input.mainModel);
-  if (inherited) return inherited;
-
-  try {
-    const available = await paseo.providers.listAvailable();
-    const first = available.providers[0];
-    if (first) {
-      const modelsRes = await paseo.providers.listModels(first.provider);
-      const modelList = modelsRes.models ?? [];
-      const preferred = modelList.find((m) => m.isDefault) ?? modelList[0];
-      if (preferred) {
-        return `${first.provider}/${preferred.id}`;
-      }
-      return first.provider;
-    }
-  } catch {
-    // Fallback below.
-  }
-
-  return "claude";
 }

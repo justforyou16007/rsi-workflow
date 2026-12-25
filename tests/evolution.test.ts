@@ -33,8 +33,8 @@ describe("项目演进", () => {
       const root = mkdtempSync(join(tmpdir(), "evolution-test-"));
       const service = new EvolutionService(async () =>
         rsiSettingsSchema.parse({
-          evolutionProviderOverride: "claude",
-          verifierProviderOverride: "claude",
+          evolutionProviderOverride: "claude/custom",
+          verifierProviderOverride: "codex/check",
         })
       );
       // Neither sibling can finish until both have started in distinct worktrees.
@@ -58,12 +58,17 @@ describe("项目演进", () => {
           create: async ({
             cwd,
             labels,
+            config,
           }: {
             cwd: string;
             labels: { rsiRole: string };
+            config: { provider: string };
           }) => ({
             archive: async () => {},
             run: async (prompt: string) => {
+              expect(config.provider).toBe(
+                labels.rsiRole === "verifiers" ? "codex/check" : "claude/custom"
+              );
               let reply: unknown;
               switch (labels.rsiRole) {
                 case "producers":
