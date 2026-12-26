@@ -36,6 +36,45 @@ export const listInstalledProjects = defineRpc({
   }),
 });
 
+const taskSchema = z.object({
+  id: z.string(),
+  family: z.enum([
+    "producers",
+    "schedulers",
+    "consumers",
+    "verifiers",
+    "integration",
+    "merge",
+  ]),
+  label: z.string(),
+  base: z.string(),
+  issueIds: z.array(z.string()),
+  plan: z.string().optional(),
+  state: z.enum([
+    "queued",
+    "preparing",
+    "running",
+    "done",
+    "failed",
+    "skipped",
+  ]),
+  started: z.number(),
+  ended: z.number().optional(),
+  cwd: z.string().optional(),
+  agentId: z.string().optional(),
+  model: z.string().optional(),
+  role: z.string().optional(),
+  error: z.string().optional(),
+});
+export type TaskNode = z.infer<typeof taskSchema>;
+const tab = z.enum(["activity", "changes", "task", "evidence"]);
+export type TaskTab = z.infer<typeof tab>;
+export const taskDetail = defineRpc({
+  name: "evolution.task",
+  input: z.object({ projectRootPath: z.string(), id: z.string(), tab }),
+  output: z.object({ text: z.string() }),
+});
+
 export const controlEvolution = defineRpc({
   name: "evolution.control",
   input: z.object({
@@ -54,6 +93,8 @@ export const controlEvolution = defineRpc({
     resumable: z.boolean(),
     configError: z.string().optional(),
     activity: z.array(z.string()),
+    tasks: z.array(taskSchema),
+    stable: z.string().optional(),
     issues: z.array(
       z.object({
         id: z.string(),

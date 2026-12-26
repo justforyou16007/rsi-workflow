@@ -147,6 +147,18 @@ export function RsiSettingsScreen({ theme }: PluginSurfaceProps) {
         </SettingsCard>
       </SettingsSection>
 
+      <SettingsSection title="演进 Agent 工作目录">
+        <SettingsCard>
+          <SettingsInput
+            label="Agent 工作根目录（可选）"
+            hint="填写项目外的绝对路径或以 ~/ 开头的路径；任务按项目和角色类别分开，留空使用系统临时目录"
+            initialValue={values.agentWorkRoot}
+            onChangeText={(text) => updateField("agentWorkRoot", text)}
+            placeholder="~/.rsi-agent-work"
+          />
+        </SettingsCard>
+      </SettingsSection>
+
       <SettingsSection title="演进角色与整理模型">
         <SettingsCard>
           <SettingsInput

@@ -103,7 +103,17 @@ export class Actors {
     public roles: Roles,
     private dir: string,
     private check: () => Promise<void>,
-    private workspaceId?: string
+    private workspaceId?: string,
+    private observe?: (
+      cwd: string,
+      data: {
+        agentId?: string;
+        role?: string;
+        model?: string;
+        prompt?: string;
+        evidence?: string;
+      }
+    ) => void
   ) {}
   async ask<T>(
     family: Family,
@@ -115,11 +125,17 @@ export class Actors {
   ) {
     const role = this.roles[family][name];
     if (!role) throw new Error(`未配置角色 ${family}/${name}`);
-    const override = family === "verifiers"
-      ? this.settings.verifierProviderOverride
-      : this.settings.evolutionProviderOverride;
-    const provider = override.trim() || await (this.inherited ??=
-      mainSessionProvider(this.paseo, join(this.dir, ".."), this.workspaceId));
+    const override =
+      family === "verifiers"
+        ? this.settings.verifierProviderOverride
+        : this.settings.evolutionProviderOverride;
+    const provider =
+      override.trim() ||
+      (await (this.inherited ??= mainSessionProvider(
+        this.paseo,
+        join(this.dir, ".."),
+        this.workspaceId
+      )));
     const modeId = await resolveAutoModeId(this.paseo, provider, cwd);
     const title = `rsi:${family}/${name}`;
     await this.check();
@@ -143,6 +159,12 @@ export class Actors {
         ].join("\n\n"),
       },
     });
+    this.observe?.(cwd, {
+      agentId: agent.id,
+      role: name,
+      model: provider,
+      prompt: `${role}\n\n${prompt}`.slice(0, 32000),
+    });
     const result = await agent.run(
       `持久证据位于 ${join(this.dir, "evidence")}，Issue 位于 ${join(
         this.dir,
@@ -159,6 +181,7 @@ export class Actors {
       .replace(/^```(?:json)?\s*|\s*```$/gi, "");
     const file = join(this.dir, "evidence", `${randomUUID()}.json`);
     await atomicWriteFile(file, raw);
+    this.observe?.(cwd, { evidence: file });
     try {
       const value = schema.parse(JSON.parse(raw));
       await agent.archive().catch(() => {});

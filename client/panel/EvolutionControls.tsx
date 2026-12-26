@@ -1,3 +1,4 @@
+import { TaskGraph } from "./TaskGraph.js";
 import { useRpc } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -5,46 +6,38 @@ import { Text, View } from "react-native";
 import { controlEvolution } from "../../shared/rpc.js";
 import { RsiBadge, RsiButton, RsiCard } from "../components/common.js";
 
-type EvolutionStatus = {
-  branch: string;
-  goals: string;
-  testCommand: string;
-  running: boolean;
-  resumable: boolean;
-  activity: string[];
-  issues: Array<{
-    id: string;
-    title: string;
-    priority: number;
-    closed: boolean;
-    markdown: string;
-  }>;
-  error?: string;
-  configError?: string;
-};
 type EvolutionAction = "status" | "start" | "pause" | "resume" | "scan";
 
 export function EvolutionControls({
+  monitor,
+  onStatus,
   workspaceId,
   projectRootPath,
   theme,
 }: {
+  monitor: boolean;
+  onStatus: () => void;
   workspaceId: string;
   projectRootPath: string;
   theme: PluginTheme;
 }) {
   const callEvolution = useRpc(controlEvolution);
-  const [status, setStatus] = useState<EvolutionStatus | null>(null);
+  const [status, setStatus] = useState<Awaited<
+    ReturnType<typeof callEvolution>
+  > | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const pending = useRef(false);
 
+  const generation = useRef(0);
   const refresh = useCallback(async () => {
     if (pending.current) return;
     try {
+      const id = ++generation.current;
       const result = await callEvolution({ projectRootPath, action: "status" });
+      if (id !== generation.current) return;
       setStatus(result);
-      setError(result.configError ?? result.error ?? "");
+      setError("");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -60,6 +53,7 @@ export function EvolutionControls({
 
   const act = async (action: EvolutionAction) => {
     if (pending.current) return;
+    generation.current++;
     pending.current = true;
     setBusy(true);
     try {
@@ -76,7 +70,8 @@ export function EvolutionControls({
           : {}),
       });
       setStatus(result);
-      setError(result.configError ?? result.error ?? "");
+      setError("");
+      onStatus();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -85,135 +80,125 @@ export function EvolutionControls({
     }
   };
 
+  const failure = error || (monitor ? status?.error : status?.configError);
   return (
     <RsiCard theme={theme}>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-        <Text
-          style={{
-            color: theme.colors.foreground,
-            fontSize: 14,
-            fontWeight: "700",
-          }}
-        >
-          项目演进
-        </Text>
-        <RsiBadge
-          theme={theme}
-          label={status ? (status.running ? "运行中" : "已暂停") : "状态未知"}
-          tone={status?.running ? "success" : "neutral"}
-        />
-      </View>
-      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-        安装指南后新建主会话，说明目标并确认方案。主会话自动写入配置，无需填表。核对下方命令后再授权：在独立验证和临时
-        worktree
-        中的集成命令成功后，将变更提升至已有且未检出的本地演进分支；不会推送。暂停停止新的派发与合并。
-      </Text>
-      <Text selectable style={{ color: theme.colors.foreground }}>
-        {status?.goals || "等待主会话写入 .rsi/goals.md"}
-      </Text>
-      <Text selectable style={{ color: theme.colors.foreground }}>
-        演进分支：{status?.branch || "未配置"}
-        {"\n"}集成命令：{status?.testCommand || "未配置"}
-      </Text>
-      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-        <RsiButton
-          theme={theme}
-          label="扫描"
-          variant="secondary"
-          disabled={busy || !status?.running}
-          onPress={() => void act("scan")}
-        />
-        <RsiButton
-          theme={theme}
-          label="刷新状态"
-          variant="secondary"
-          disabled={busy}
-          onPress={() => void refresh()}
-        />
-        {status?.running ? (
-          <RsiButton
-            theme={theme}
-            label="暂停"
-            variant="secondary"
-            disabled={busy}
-            onPress={() => void act("pause")}
-          />
-        ) : (
-          <RsiButton
-            theme={theme}
-            label={status?.resumable ? "恢复" : "确认授权并启动"}
-            variant="secondary"
-            disabled={
-              busy ||
-              !status?.branch ||
-              !status.testCommand ||
-              !status.goals ||
-              !!status.configError
-            }
-            onPress={() => void act(status?.resumable ? "resume" : "start")}
-          />
-        )}
-      </View>
-      {error ? (
-        <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>
-          {error}
+      {failure ? (
+        <Text selectable style={{ color: theme.colors.statusDanger }}>
+          {failure}
         </Text>
       ) : null}
-      {status ? (
+      {!monitor ? (
         <>
-          <Text
-            style={{
-              color: theme.colors.foreground,
-              fontSize: 13,
-              fontWeight: "600",
-            }}
-          >
-            活动
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+            安装指南后，在主会话确认目标与方案。请核对以下配置：插件会在隔离目录执行测试，验证和测试通过后更新本地演进分支，不会推送。
           </Text>
-          {status.activity.length ? (
-            status.activity.map((item, index) => (
-              <Text
-                key={index}
-                style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}
-              >
-                {item}
-              </Text>
-            ))
-          ) : (
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-              暂无活动
-            </Text>
-          )}
-          <Text
-            style={{
-              color: theme.colors.foreground,
-              fontSize: 13,
-              fontWeight: "600",
-            }}
-          >
-            问题
+          <Text selectable style={{ color: theme.colors.foreground }}>
+            {status?.goals || "等待主会话写入 .rsi/goals.md"}
           </Text>
-          {status.issues.length ? (
-            status.issues.map((issue) => (
-              <View key={issue.id} style={{ gap: 3 }}>
-                <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
-                  {issue.id} · P{issue.priority} · {issue.title} ·{" "}
-                  {issue.closed ? "已关闭" : "开放"}
-                </Text>
-                <Text
-                  style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}
-                >
-                  {issue.markdown}
-                </Text>
-              </View>
-            ))
+          <Text selectable style={{ color: theme.colors.foreground }}>
+            演进分支：{status?.branch || "未配置"}
+            {"\n"}集成命令：{status?.testCommand || "未配置"}
+          </Text>
+          {status?.running || status?.resumable ? (
+            <RsiButton
+              theme={theme}
+              label="前往状态页管理演进"
+              onPress={onStatus}
+            />
           ) : (
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-              暂无问题
-            </Text>
+            <RsiButton
+              theme={theme}
+              label="确认授权并启动"
+              disabled={
+                busy ||
+                !status?.branch ||
+                !status.testCommand ||
+                !status.goals ||
+                !!status.configError
+              }
+              onPress={() => void act("start")}
+            />
           )}
         </>
-      ) : null}
+      ) : status ? (
+        <>
+          <View
+            style={{
+              flexDirection: "row",
+              flexWrap: "wrap",
+              gap: 8,
+              alignItems: "center",
+            }}
+          >
+            <RsiBadge
+              theme={theme}
+              label={
+                status.running
+                  ? "● 运行中"
+                  : status.resumable
+                    ? "Ⅱ 已暂停"
+                    : status.error
+                      ? "! 已停止"
+                      : "未启动"
+              }
+              tone={
+                status.running ? "success" : status.error ? "danger" : "neutral"
+              }
+            />
+            {status.running && (
+              <RsiButton
+                theme={theme}
+                label="扫描"
+                variant="secondary"
+                disabled={busy}
+                onPress={() => void act("scan")}
+              />
+            )}
+            {(status.running || status.resumable) && (
+              <RsiButton
+                theme={theme}
+                label={status.running ? "暂停" : "恢复"}
+                variant="secondary"
+                disabled={busy}
+                onPress={() => void act(status.running ? "pause" : "resume")}
+              />
+            )}
+            <RsiButton
+              theme={theme}
+              label="刷新"
+              variant="secondary"
+              disabled={busy}
+              onPress={() => void refresh()}
+            />
+          </View>
+          <Text selectable style={{ color: theme.colors.foregroundMuted }}>
+            {status.branch || "未配置分支"} ·{" "}
+            {status.stable?.slice(0, 10) || "—"}
+            {"\n"}
+            {status.testCommand}
+          </Text>
+          {status.activity
+            .filter((a) => a.startsWith("保留待检查目录"))
+            .map((a) => (
+              <Text
+                key={a}
+                selectable
+                style={{ color: theme.colors.statusWarning }}
+              >
+                {a}
+              </Text>
+            ))}
+          <TaskGraph
+            root={projectRootPath}
+            theme={theme}
+            tasks={status.tasks}
+            issues={status.issues}
+          />
+        </>
+      ) : (
+        <Text style={{ color: theme.colors.foregroundMuted }}>读取状态…</Text>
+      )}
     </RsiCard>
   );
 }

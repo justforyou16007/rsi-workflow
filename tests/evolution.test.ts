@@ -31,8 +31,10 @@ describe("项目演进", () => {
     "runs a real git cycle: %s",
     async (scenario) => {
       const root = mkdtempSync(join(tmpdir(), "evolution-test-"));
+      const workRoot = mkdtempSync(join(tmpdir(), "rsi-agent-test-"));
       const service = new EvolutionService(async () =>
         rsiSettingsSchema.parse({
+          agentWorkRoot: workRoot,
           evolutionProviderOverride: "claude/custom",
           verifierProviderOverride: "codex/check",
         })
@@ -64,6 +66,7 @@ describe("项目演进", () => {
             labels: { rsiRole: string };
             config: { provider: string };
           }) => ({
+            id: `agent-${cwd.split("/").pop()}`,
             archive: async () => {},
             run: async (prompt: string) => {
               expect(config.provider).toBe(
@@ -246,7 +249,45 @@ describe("项目演进", () => {
           },
           { timeout: 10000 }
         );
-        const { issues } = await status();
+        const { issues, tasks } = await status();
+        const checks = tasks.filter((t) => t.family === "verifiers" && t.plan);
+        const attempts = tasks.filter(
+          (t) => t.family === "consumers" && t.plan
+        );
+        expect(new Set(attempts.map((t) => t.plan)).size).toBe(2);
+        expect(checks.length).toBeGreaterThan(0);
+        const delivery = attempts.find((t) => t.plan === checks[0].plan)!;
+        expect(delivery.agentId).toMatch(/^agent-/);
+        expect(delivery).not.toHaveProperty("prompt");
+        expect(delivery).not.toHaveProperty("evidence");
+        expect(
+          tasks
+            .filter((t) => t.cwd)
+            .every(
+              (t) =>
+                t.cwd?.startsWith(workRoot + "/") &&
+                t.cwd.includes("/" + t.family + "/")
+            )
+        ).toBe(true);
+        expect(tasks.find((t) => t.family === "producers")?.issueIds).toEqual(
+          delivery.issueIds
+        );
+        expect(tasks.find((t) => t.family === "merge")?.state).toBe(
+          scenario === "improved" ? "done" : "skipped"
+        );
+        if (scenario === "failed tests")
+          expect(tasks.find((t) => t.family === "integration")?.state).toBe(
+            "failed"
+          );
+        const input = {
+          projectRootPath: root,
+          id: delivery.id,
+          tab: "evidence" as const,
+        };
+        expect((await service.detail(input, paseo)).text).toContain("自测 720");
+        await expect(
+          service.detail({ ...input, projectRootPath: workRoot }, paseo)
+        ).rejects.toThrow("任务不存在");
         const parent = issues.find((i) => i.closed)!;
         const child = issues.find((i) => !i.closed)!;
         expect(child.markdown).toContain(parent.id);
@@ -271,6 +312,7 @@ describe("项目演进", () => {
         expect((await status()).issues).toEqual(issues);
       } finally {
         service.stop();
+        rmSync(workRoot, { force: true, recursive: true });
         rmSync(root, { force: true, recursive: true });
       }
     }

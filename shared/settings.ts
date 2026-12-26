@@ -7,6 +7,7 @@ export const rsiSettingsSchema = z.object({
   autoOrganizeEnabled: z.boolean().default(true),
   autoOrganizeCardThreshold: z.number().int().min(1).max(100).default(5),
   autoOrganizeIntervalHours: z.number().min(0.5).max(720).default(24),
+  agentWorkRoot: z.string().default(""),
   evolutionProviderOverride: z.string().default(""),
   verifierProviderOverride: z.string().default(""),
   organizerProviderOverride: z.string().default(""),
