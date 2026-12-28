@@ -36,74 +36,49 @@ export const listInstalledProjects = defineRpc({
   }),
 });
 
-const taskSchema = z.object({
-  id: z.string(),
-  family: z.enum([
-    "producers",
-    "schedulers",
-    "consumers",
-    "verifiers",
-    "integration",
-    "merge",
-  ]),
-  label: z.string(),
-  base: z.string(),
-  issueIds: z.array(z.string()),
-  plan: z.string().optional(),
-  state: z.enum([
-    "queued",
-    "preparing",
-    "running",
-    "done",
-    "failed",
-    "skipped",
-  ]),
-  started: z.number(),
-  ended: z.number().optional(),
-  cwd: z.string().optional(),
-  agentId: z.string().optional(),
-  model: z.string().optional(),
-  role: z.string().optional(),
-  error: z.string().optional(),
-});
-export type TaskNode = z.infer<typeof taskSchema>;
-const tab = z.enum(["activity", "changes", "task", "evidence"]);
+import { roundSchema } from "./round.js";
+export type { TaskNode, RoundView } from "./round.js";
+const tab = z.enum(["activity", "changes", "task", "evidence", "summary"]);
 export type TaskTab = z.infer<typeof tab>;
 export const taskDetail = defineRpc({
   name: "evolution.task",
-  input: z.object({ projectRootPath: z.string(), id: z.string(), tab }),
+  input: z.object({
+    projectRootPath: z.string(),
+    round: z.number().int().positive(),
+    id: z.string(),
+    tab,
+  }),
   output: z.object({ text: z.string() }),
 });
-
 export const controlEvolution = defineRpc({
   name: "evolution.control",
   input: z.object({
     projectRootPath: z.string(),
-    workspaceId: z.string().min(1).optional(),
-    action: z.enum(["status", "start", "pause", "resume", "scan"]),
+    workspaceId: z.string().optional(),
+    action: z.enum(["status", "start", "pause", "resume", "scan", "abort"]),
+    round: z.number().int().positive().optional(),
     branch: z.string().optional(),
     goals: z.string().optional(),
     testCommand: z.string().optional(),
+    validationRunsPerRound: z.number().optional(),
+    supplementCommand: z.string().optional(),
+    solverCount: z.number().optional(),
+    verifierCount: z.number().optional(),
   }),
   output: z.object({
     branch: z.string(),
     goals: z.string(),
     testCommand: z.string(),
+    validationRunsPerRound: z.number(),
+    supplementCommand: z.string(),
+    solverCount: z.number(),
+    verifierCount: z.number(),
     running: z.boolean(),
     resumable: z.boolean(),
     configError: z.string().optional(),
-    activity: z.array(z.string()),
-    tasks: z.array(taskSchema),
     stable: z.string().optional(),
-    issues: z.array(
-      z.object({
-        id: z.string(),
-        title: z.string(),
-        priority: z.number(),
-        closed: z.boolean(),
-        markdown: z.string(),
-      })
-    ),
+    rounds: z.array(z.number()),
+    round: roundSchema.optional(),
     error: z.string().optional(),
   }),
 });

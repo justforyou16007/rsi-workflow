@@ -1,29 +1,28 @@
 import type { Family } from "./actors.js";
 
-export const limits = {
-  producers: 16,
-  consumers: 16,
-  schedulers: 4,
-  verifiers: 4,
-} as const;
+// Default organization sizes for round planning, not global family caps.
+export const limits = { solver: 8, verifier: 4 } as const;
 export const globalLimit = 32;
 
-// Reserve both capacities together. A full family must not block another family.
+type Job = { family: Family; ready: () => boolean; start: () => void };
+
 export class AgentPool {
   private total = 0;
-  private active = { producers: 0, consumers: 0, schedulers: 0, verifiers: 0 };
-  private queue: { family: Family; ready: () => boolean; start: () => void }[] =
-    [];
+  private lastStarted?: Family;
+  private queue: Job[] = [];
 
   drain() {
     while (this.total < globalLimit) {
-      const index = this.queue.findIndex(
-        ({ family, ready }) => this.active[family] < limits[family] && ready()
+      // Give the other organization the next slot when both have ready work.
+      // Neither paused jobs nor an idle organization reserve unused capacity.
+      let index = this.queue.findIndex(
+        ({ family, ready }) => family !== this.lastStarted && ready()
       );
+      if (index < 0) index = this.queue.findIndex(({ ready }) => ready());
       if (index < 0) return;
       const [job] = this.queue.splice(index, 1);
+      this.lastStarted = job.family;
       this.total++;
-      this.active[job.family]++;
       job.start();
     }
   }
@@ -40,7 +39,6 @@ export class AgentPool {
     try {
       return await task();
     } finally {
-      this.active[family]--;
       this.total--;
       this.drain();
     }
@@ -53,7 +51,9 @@ export async function parallel<A, B>(
   items: readonly A[],
   task: (item: A) => Promise<B>
 ): Promise<B[]> {
-  const results = await Promise.allSettled(items.map(task));
+  const results = await Promise.allSettled(
+    items.map(async (item) => task(item))
+  );
   return results.map((result) => {
     if (result.status === "rejected") throw result.reason;
     return result.value;

@@ -79,6 +79,38 @@ function publicEntry(item: AgentTimelineItem): string | undefined {
   }
 }
 
+/** Summarize only the public, projected Paseo events, never model reasoning. */
+export async function traceSummary(paseo: ServerPaseoApi, agentId?: string) {
+  if (!agentId) return "";
+  try {
+    const page = await paseo.agents
+      .ref(agentId)
+      .timeline.refetch({
+        direction: "tail",
+        projection: "projected",
+        limit: activityLimit,
+      });
+    if (page.error) return "";
+    const events: string[] = [];
+    let calls = 0;
+    for (const { item } of page.entries) {
+      if (item.type === "tool_call") {
+        calls++;
+        const subject = toolFields(item.detail)[0]?.split("\n")[0] ?? "";
+        events.push(`${item.name} · ${item.status} ${clip(subject, 100)}`);
+      } else if (item.type === "assistant_message")
+        events.push(`回复 · ${clip(item.text.trim(), 180)}`);
+    }
+    if (!events.length) return "";
+    return [
+      `Paseo 最近 ${page.entries.length} 条事件 · ${calls} 次工具调用`,
+      ...events.slice(-10),
+    ].join("\n");
+  } catch {
+    return "";
+  }
+}
+
 async function activity(
   paseo: ServerPaseoApi,
   agentId?: string

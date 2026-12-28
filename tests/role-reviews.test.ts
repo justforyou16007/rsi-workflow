@@ -1,8 +1,7 @@
-import { mkdtemp, readFile, writeFile, rm, mkdir } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile, rm, mkdir, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { it, expect, vi } from "vitest";
-import { issue, list } from "../server/evolution/issues.js";
 import { requestRole, RoleReviews } from "../server/evolution/reviews.js";
 import type { ServerPaseoApi } from "../server/paseo-types.js";
 
@@ -14,22 +13,31 @@ it.each(["local", "install", "dismiss"])("role review: %s", async (mode) => {
     const reviews = new RoleReviews(library);
     const need = {
       roleNeed: {
-        family: "verifiers",
+        family: "verifier",
         name: "stats",
         reason: "没有统计验证者",
         evidence: "重复实验结果波动",
         proposal: "独立分析统计显著性",
       },
     };
-    const source = issue("性能", "G001", 1, "测试");
-    const other = issue("准确率", "G002", 0, "测试");
+    const source = { id: "solver-01", goal: "G001", priority: 1 };
+    const other = { id: "verifier-01", goal: "G002", priority: 0 };
+    const legacy = join(dir, "issues", "ISSUE-previous.md");
+    await mkdir(join(dir, "issues"), { recursive: true });
+    await writeFile(legacy, "旧 Issue 必须原样保留");
+    expect(await requestRole(dir, source, null, "log.json")).toBe(false);
+    await expect(requestRole(dir, source, { roleNeed: { ...need.roleNeed, family: "verifiers" } }, "log.json")).rejects.toThrow();
     await Promise.all(
       [source, source, other].map((i) => requestRole(dir, i, need, "log.json"))
     );
-    const records = await list(dir);
+    const folder = join(dir, "role-reviews");
+    const records = await readdir(folder);
     expect(records).toHaveLength(1);
-    expect(records[0].review?.sources).toHaveLength(2);
-    const id = records[0].id;
+    const record = async () => JSON.parse(await readFile(join(folder, records[0]), "utf8"));
+    const { id } = await record();
+    expect((await record()).sources.sort()).toEqual([source.id, other.id].sort());
+    expect(await readdir(join(dir, "issues"))).toEqual(["ISSUE-previous.md"]);
+    expect(await readFile(legacy, "utf8")).toBe("旧 Issue 必须原样保留");
     const create = vi.fn(async () => ({ id: "review" }));
     const paseo = {
       agents: {
@@ -56,13 +64,15 @@ it.each(["local", "install", "dismiss"])("role review: %s", async (mode) => {
         paseo,
         "claude"
       );
-    const shared = join(library, "verifiers", "stats.md"),
-      local = join(dir, "roles", "verifiers", "stats.md");
-    await run("list");
+    const shared = join(library, "verifier", "stats.md"),
+      local = join(dir, "roles", "verifier", "stats.md");
+    expect(await run("list")).toMatchObject({
+      cards: [{ id, name: "stats", family: "verifier" }],
+    });
     expect(create).not.toHaveBeenCalled();
     if (mode === "dismiss") {
       await run("dismiss");
-      expect((await list(dir))[0].closed).toBe(true);
+      expect((await record()).status).toBe("dismissed");
       await expect(readFile(shared)).rejects.toMatchObject({ code: "ENOENT" });
       return;
     }
@@ -75,8 +85,8 @@ it.each(["local", "install", "dismiss"])("role review: %s", async (mode) => {
     await expect(run("approve", "初稿")).rejects.toThrow("草稿已变化");
     await expect(run("approve", "修改后", "../bad")).rejects.toThrow();
     await expect(readFile(shared)).rejects.toMatchObject({ code: "ENOENT" });
-    await mkdir(join(library, "verifiers"), { recursive: true });
-    await writeFile(join(library, "verifiers", "taken.md"), "旧模板");
+    await mkdir(join(library, "verifier"), { recursive: true });
+    await writeFile(join(library, "verifier", "taken.md"), "旧模板");
     await expect(run("approve", "修改后", "taken")).rejects.toThrow("同名角色");
     await run("preview");
     await run("approve", "修改后");
@@ -85,7 +95,12 @@ it.each(["local", "install", "dismiss"])("role review: %s", async (mode) => {
       expect(await readFile(local, "utf8")).toBe("修改后");
     else
       await expect(readFile(local)).rejects.toMatchObject({ code: "ENOENT" });
-    expect((await list(dir))[0].closed).toBe(true);
+    expect((await record()).status).toBe("approved");
+    expect(await run("list")).toEqual({ cards: [] });
+    await requestRole(dir, source, need, "duplicate.json");
+    expect(await run("list")).toEqual({ cards: [] });
+    await requestRole(dir, { ...source, id: "next-round-task" }, need, "next.json");
+    expect(await run("list")).toMatchObject({ cards: [{ family: "verifier" }] });
     await expect(run("approve", "修改后")).rejects.toThrow("已处理");
   } finally {
     await rm(root, { recursive: true, force: true });

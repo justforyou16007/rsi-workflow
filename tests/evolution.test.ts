@@ -1,4 +1,3 @@
-import { list } from "../server/evolution/issues.js";
 import { execFileSync } from "node:child_process";
 import {
   mkdirSync,
@@ -27,294 +26,247 @@ describe("项目演进", () => {
     expect(() => parseGoals("## G001 [P9] 无效")).toThrow();
     expect(() => parseGoals("## G001 [P0] 一\n## G001 [P2] 二")).toThrow();
   });
-  it.each(["improved", "failed tests", "no gain", "missing role"] as const)(
-    "runs a real git cycle: %s",
+  it.each([
+    "audit",
+    "gap",
+    "exhausted",
+    "failed",
+    "restart",
+    "two rounds",
+    "no gain",
+    "no candidate",
+    "paused",
+  ] as const)(
+    "dual graph: %s",
     async (scenario) => {
-      const root = mkdtempSync(join(tmpdir(), "evolution-test-"));
-      const workRoot = mkdtempSync(join(tmpdir(), "rsi-agent-test-"));
-      const service = new EvolutionService(async () =>
-        rsiSettingsSchema.parse({
-          agentWorkRoot: workRoot,
-          evolutionProviderOverride: "claude/custom",
-          verifierProviderOverride: "codex/check",
-        })
-      );
-      // Neither sibling can finish until both have started in distinct worktrees.
-      const pair = () => {
-        const dirs = new Set<string>();
-        return async (cwd: string) => {
-          dirs.add(cwd);
-          await vi.waitFor(() => expect(dirs.size).toBe(2), {
-            timeout: 3000,
-            interval: 10,
-          });
-        };
+      const dir = mkdtempSync(join(tmpdir(), "evo-"));
+      const root = join(dir, "repo");
+      mkdirSync(root);
+      git(root, "init", "-b", "main");
+      git(root, "config", "user.email", "test@example.com");
+      git(root, "config", "user.name", "Test");
+      writeFileSync(join(root, "rate"), "0");
+      git(root, "add", "rate");
+      git(root, "commit", "-m", "base");
+      git(root, "branch", "stable");
+      const base = git(root, "rev-parse", "HEAD");
+      const log = join(dir, "calls");
+      const goals = "## G001 [P0] 提升吞吐量";
+      const cfg = {
+        branch: "stable",
+        solverCount: 2,
+        verifierCount: 2,
+        validationRunsPerRound: scenario === "exhausted" ? 1 : 2,
+        testCommand: `echo full >> '${log}'; git rev-parse HEAD; ${scenario === "failed" ? "exit 1" : "echo measured"}`,
+        supplementCommand: `echo extra >> '${log}'; echo more`,
       };
-      const plansTogether = pair(),
-        checksTogether = pair();
-      const scans: string[] = [];
-      let checked = "";
-      let scheduled = 0;
+      mkdirSync(join(root, ".rsi"));
+      writeFileSync(join(root, ".rsi", "goals.md"), goals);
+      writeFileSync(join(root, ".rsi", "evolution.json"), JSON.stringify(cfg));
+      const make = () =>
+        new EvolutionService(async () =>
+          rsiSettingsSchema.parse({
+            evolutionProviderOverride: "claude/test",
+            verifierProviderOverride: "codex/test",
+            agentWorkRoot: join(dir, "workspace"),
+          })
+        );
+      let service = make();
+      let count = 0,
+        audits = 0;
+      const plans = new Set<string>();
+      const refetch = vi.fn(async () => ({
+        entries: [
+          { item: { type: "assistant_message", text: "已检查日志" } },
+          { item: { type: "reasoning", text: "PRIVATE" } },
+        ],
+      }));
       const paseo = {
         agents: {
+          ref: () => ({ timeline: { refetch } }),
           create: async ({
             cwd,
-            labels,
             config,
+            labels,
           }: {
             cwd: string;
-            labels: { rsiRole: string };
             config: { provider: string };
+            labels: { rsiRole: string };
           }) => ({
-            id: `agent-${cwd.split("/").pop()}`,
+            id: "agent-" + ++count,
             archive: async () => {},
             run: async (prompt: string) => {
+              const [round, f, stage, id] = prompt.split(" ");
+              expect(labels.rsiRole).toBe(f);
               expect(config.provider).toBe(
-                labels.rsiRole === "verifiers" ? "codex/check" : "claude/custom"
+                f === "solver" ? "claude/test" : "codex/test"
               );
-              let reply: unknown;
-              switch (labels.rsiRole) {
-                case "producers":
-                  expect(git(cwd, "remote")).toBe("");
-                  expect(git(cwd, "branch", "--list", "evolution")).toBe("");
-                  scans.push(git(cwd, "rev-parse", "HEAD"));
-                  reply =
-                    scans.length === 1
-                      ? [
-                          {
-                            goal: "G001",
-                            title: "吞吐量不足",
-                            problem: "目标 1000",
-                            evidence: "实测 600",
-                          },
-                        ]
-                      : [];
-                  break;
-                case "schedulers":
-                  reply = {
-                    publish: ++scheduled === 1,
-                    reason: "审核",
-                    consumer: "general",
-                    verifiers:
-                      scenario === "no gain"
-                        ? ["general", "other"]
-                        : ["general"],
-                  };
-                  break;
-                case "consumers":
-                  if (prompt.includes("仅分析")) {
-                    reply = {
-                      plans: ["批处理", "增大缓存"],
-                      evidence: "可复现",
-                    };
-                    break;
-                  }
-                  await plansTogether(cwd);
-                  if (prompt.includes("本次方案：增大缓存")) {
-                    reply = { submitted: false, evidence: "增大缓存无效" };
-                    break;
-                  }
-                  writeFileSync(join(cwd, "rate"), "720");
-                  git(cwd, "commit", "-am", "batch");
-                  reply = { submitted: true, evidence: "自测 720" };
-                  break;
-                case "verifiers":
-                  if (prompt.includes("独立验证候选")) {
-                    if (scenario === "no gain") await checksTogether(cwd);
-                    if (scenario === "improved")
-                      await service.control(
-                        { action: "pause", projectRootPath: root },
-                        paseo
-                      );
-                    checked = git(cwd, "rev-parse", "HEAD");
-                    reply = {
-                      improved: scenario !== "no gain",
-                      constraintsPassed: true,
-                      evidence: "独立测量",
-                      roleNeed:
-                        scenario === "missing role"
-                          ? {
-                              family: "verifiers",
-                              name: "stats",
-                              reason: "缺少统计分析",
-                              evidence: "结果波动",
-                              proposal: "复测显著性",
-                            }
-                          : undefined,
-                    };
-                  } else
-                    reply = {
-                      remaining: "继续排查等待时间",
-                      evidence: "仍未解决",
-                    };
-                  break;
+              const node = {
+                id: "work",
+                label: "任务",
+                task: "测试任务",
+                deps: [],
+              };
+              let value: unknown;
+              if (stage === "plan") {
+                plans.add(id);
+                await vi.waitFor(() => expect(plans.size).toBe(4), {
+                  interval: 10,
+                  timeout: 3000,
+                });
+                value = { nodes: [node] };
               }
-              return { status: "idle", lastMessage: JSON.stringify(reply) };
+              if (stage === "review") value = { observations: ["合并"] };
+              if (stage === "edit") {
+                const key = round === "R1" ? "work" : `${f}-work`;
+                value = {
+                  nodes: [
+                    {
+                      ...node,
+                      id: key,
+                      owner: 1,
+                      sources: ["p1:work", "p2:work"],
+                    },
+                  ],
+                  selected: [key],
+                  root: key,
+                  rationale: "合并相同方案",
+                };
+              }
+              if (stage === "execute") {
+                if (f === "solver" && scenario !== "no candidate") {
+                  writeFileSync(join(cwd, "rate"), round);
+                  git(cwd, "commit", "-am", "change");
+                }
+                value = { completed: true, result: "完成" };
+              }
+              if (stage === "audit") {
+                audits++;
+                expect(prompt).toContain("git rev-parse HEAD");
+                if (scenario === "restart" && audits === 1)
+                  throw new Error("audit interrupted");
+                if (scenario === "paused")
+                  await service.control(
+                    { projectRootPath: root, action: "pause" },
+                    paseo
+                  );
+                const gap =
+                  audits === 1 &&
+                  (scenario === "gap" || scenario === "exhausted");
+                value = {
+                  sufficient: !gap,
+                  improved: scenario !== "no gain",
+                  constraintsPassed: true,
+                  reason: "证据判断",
+                  gap: gap ? "缺边界记录" : "",
+                  targeted: true,
+                  next:
+                    scenario === "two rounds" && round === "R1"
+                      ? "另一条路径"
+                      : "",
+                };
+              }
+              return { status: "idle", lastMessage: JSON.stringify(value) };
             },
           }),
         },
       } as unknown as ServerPaseoApi;
       const status = () =>
-        service.control({ action: "status", projectRootPath: root }, paseo);
-      try {
-        git(root, "init", "-b", "main");
-        git(root, "config", "user.name", "Test");
-        git(root, "config", "user.email", "test@example.com");
-        writeFileSync(join(root, "rate"), "600");
-        git(root, "add", "rate");
-        git(root, "commit", "-m", "base");
-        git(root, "branch", "evolution");
-        const initial = git(root, "rev-parse", "main");
-        mkdirSync(join(root, ".rsi"));
-        if (scenario === "no gain") {
-          const dir = join(root, ".rsi/roles/verifiers");
-          mkdirSync(dir, { recursive: true });
-          for (const name of ["general", "other"])
-            writeFileSync(join(dir, name + ".md"), name);
-        }
-        writeFileSync(join(root, ".rsi/goals.md"), "## G001 [P1] 吞吐量 1000");
-        writeFileSync(
-          join(root, ".rsi/evolution.json"),
-          JSON.stringify({
-            branch: "evolution",
-            testCommand:
-              scenario === "failed tests"
-                ? 'node -e "process.exit(1)"'
-                : "node -e \"if(require('fs').readFileSync('rate','utf8')!=='720') process.exit(1)\"",
-          })
+        service.control({ projectRootPath: root, action: "status" }, paseo);
+      const start = {
+        action: "start" as const,
+        projectRootPath: root,
+        ...cfg,
+        goals,
+      };
+      const wait = async () => {
+        await vi.waitFor(
+          async () => expect((await status()).running).toBe(false),
+          { timeout: 10000 }
         );
-        const { branch, goals, testCommand } = await status();
+        return status();
+      };
+      try {
         await expect(
-          service.control(
-            {
-              action: "start",
-              projectRootPath: root,
-              branch,
-              goals,
-              testCommand: "different",
-            },
-            paseo
-          )
+          service.control({ ...start, testCommand: "changed" }, paseo)
         ).rejects.toThrow("配置已变化");
-        await service.control(
+        await service.control(start, paseo);
+        let state = await wait();
+        if (scenario === "no candidate") {
+          expect(state.round?.phase).toBe("blocked");
+          expect(state.round?.used).toBe(0);
+          await service.control(
+            { projectRootPath: root, action: "abort", round: 1 },
+            paseo
+          );
+          expect((await status()).round?.phase).toBe("aborted");
+          return;
+        }
+        if (scenario === "paused") {
+          expect(state.resumable).toBe(true);
+          expect(git(root, "rev-parse", "stable")).toBe(base);
+          await service.control(
+            { projectRootPath: root, action: "resume" },
+            paseo
+          );
+          state = await wait();
+        }
+        if (scenario === "restart") {
+          expect(state.error).toContain("audit interrupted");
+          service.stop();
+          service = make();
+          await expect(
+            service.control({ projectRootPath: root, action: "scan" }, paseo)
+          ).rejects.toThrow("授权");
+          await service.control(start, paseo);
+          state = await wait();
+        }
+        expect(state.error).toBeUndefined();
+        const r = state.round!;
+        expect(r.phase).toBe("closed");
+        expect(r.number).toBe(scenario === "two rounds" ? 2 : 1);
+        expect(r.used).toBe(scenario === "gap" ? 2 : 1);
+        expect(readFileSync(log, "utf8").trim()).toBe(
+          scenario === "gap"
+            ? "full\nextra"
+            : scenario === "two rounds"
+              ? "full\nfull"
+              : "full"
+        );
+        expect(git(root, "rev-parse", "stable")).toBe(
+          ["exhausted", "failed", "no gain"].includes(scenario)
+            ? base
+            : r.candidate
+        );
+        expect(git(root, "rev-parse", "main")).toBe(base);
+        const earlier = await service.control(
+          { projectRootPath: root, action: "status", round: 1 },
+          paseo
+        );
+        expect(earlier.round?.base).toBe(base);
+        for (const family of ["solver", "verifier"])
+          expect(
+            readFileSync(
+              join(root, ".rsi/rounds/R1", family, "graph.json"),
+              "utf8"
+            )
+          ).toContain(`${family}-work`);
+        const detail = await service.detail(
           {
-            action: "start",
             projectRootPath: root,
-            branch,
-            goals,
-            testCommand,
+            round: 1,
+            id: "solver-work",
+            tab: "summary",
           },
           paseo
         );
-        if (scenario === "missing role") {
-          await vi.waitFor(
-            async () => {
-              const state = await status();
-              expect(state.error).toBeUndefined();
-              expect(state.activity).toEqual([]);
-              expect(state.issues).toHaveLength(1);
-              expect(state.issues[0].closed).toBe(false);
-              expect(
-                (await list(join(root, ".rsi"))).find((i) => i.review)?.review
-                  ?.sources
-              ).toEqual([state.issues[0].id]);
-            },
-            { timeout: 10000 }
-          );
-          expect(git(root, "rev-parse", "evolution")).toBe(initial);
-          expect(scheduled).toBe(1);
-          return;
-        }
-        if (scenario === "improved") {
-          await vi.waitFor(
-            async () => {
-              expect((await status()).running).toBe(false);
-              expect(checked).not.toBe("");
-            },
-            { timeout: 5000 }
-          );
-          expect(git(root, "rev-parse", "evolution")).toBe(initial);
-          await service.control(
-            { action: "resume", projectRootPath: root },
-            paseo
-          );
-        }
-        await vi.waitFor(
-          async () => {
-            const state = await status();
-            if (state.error) throw new Error(state.error);
-            expect(state.issues).toHaveLength(2);
-            expect(scheduled).toBe(2);
-            expect(state.activity).toEqual([]);
-          },
-          { timeout: 10000 }
-        );
-        const { issues, tasks } = await status();
-        const checks = tasks.filter((t) => t.family === "verifiers" && t.plan);
-        const attempts = tasks.filter(
-          (t) => t.family === "consumers" && t.plan
-        );
-        expect(new Set(attempts.map((t) => t.plan)).size).toBe(2);
-        expect(checks.length).toBeGreaterThan(0);
-        const delivery = attempts.find((t) => t.plan === checks[0].plan)!;
-        expect(delivery.agentId).toMatch(/^agent-/);
-        expect(delivery).not.toHaveProperty("prompt");
-        expect(delivery).not.toHaveProperty("evidence");
-        expect(
-          tasks
-            .filter((t) => t.cwd)
-            .every(
-              (t) =>
-                t.cwd?.startsWith(workRoot + "/") &&
-                t.cwd.includes("/" + t.family + "/")
-            )
-        ).toBe(true);
-        expect(tasks.find((t) => t.family === "producers")?.issueIds).toEqual(
-          delivery.issueIds
-        );
-        expect(tasks.find((t) => t.family === "merge")?.state).toBe(
-          scenario === "improved" ? "done" : "skipped"
-        );
-        if (scenario === "failed tests")
-          expect(tasks.find((t) => t.family === "integration")?.state).toBe(
-            "failed"
-          );
-        const input = {
-          projectRootPath: root,
-          id: delivery.id,
-          tab: "evidence" as const,
-        };
-        expect((await service.detail(input, paseo)).text).toContain("自测 720");
-        await expect(
-          service.detail({ ...input, projectRootPath: workRoot }, paseo)
-        ).rejects.toThrow("任务不存在");
-        const parent = issues.find((i) => i.closed)!;
-        const child = issues.find((i) => !i.closed)!;
-        expect(child.markdown).toContain(parent.id);
-        expect(child.markdown).toContain("增大缓存无效");
-        expect(child.markdown).toContain("独立测量");
-        expect(child.priority).toBe(1);
-        for (const [, file] of child.markdown.matchAll(
-          /\]\(\.\.\/evidence\/([^)]*)\)/g
-        ))
-          expect(
-            readFileSync(join(root, ".rsi/evidence", file), "utf8").length
-          ).toBeGreaterThan(0);
-        expect(git(root, "rev-parse", "evolution")).toBe(
-          scenario === "improved" ? checked : initial
-        );
-        expect(scans).toEqual(
-          scenario === "improved" ? [initial, checked] : [initial]
-        );
-        expect(git(root, "rev-parse", "main")).toBe(initial);
-        writeFileSync(join(root, ".rsi/goals.md"), "## G002 [P0] 新目标");
-        expect((await status()).goals).toContain("新目标");
-        expect((await status()).issues).toEqual(issues);
+        expect(detail.text).toContain("已检查日志");
+        expect(detail.text).not.toContain("PRIVATE");
       } finally {
         service.stop();
-        rmSync(workRoot, { force: true, recursive: true });
-        rmSync(root, { force: true, recursive: true });
+        rmSync(dir, { recursive: true, force: true });
       }
-    }
+    },
+    20000
   );
 });

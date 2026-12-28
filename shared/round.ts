@@ -1,0 +1,57 @@
+import { z } from "zod";
+const org = z.enum(["solver", "verifier"]);
+const taskSchema = z.object({
+  id: z.string(),
+  family: org,
+  label: z.string(),
+  base: z.string(),
+  stage: z.enum([
+    "plan",
+    "review",
+    "edit",
+    "execute",
+    "experiment",
+    "audit",
+    "supplement",
+    "decision",
+  ]),
+  deps: z.array(z.string()),
+  alternatives: z.array(z.array(z.string())).optional(),
+  state: z.enum(["queued", "running", "done", "failed", "skipped", "blocked"]),
+  started: z.number(),
+  ended: z.number().optional(),
+  cwd: z.string().optional(),
+  agentId: z.string().optional(),
+  model: z.string().optional(),
+  role: z.string().optional(),
+  error: z.string().optional(),
+  task: z.string(),
+  result: z.string().optional(),
+  trace: z.string().optional(),
+  commit: z.string().optional(),
+  sources: z.array(z.string()).optional(),
+});
+export type TaskNode = z.infer<typeof taskSchema>;
+export const roundSchema = z.object({
+  number: z.number(),
+  base: z.string(),
+  candidate: z.string().optional(),
+  budget: z.number(),
+  used: z.number(),
+  tasks: z.array(taskSchema),
+  phase: z.enum([
+    "planning",
+    "execution",
+    "experiment",
+    "audit",
+    "supplement",
+    "decision",
+    "closed",
+    "blocked",
+    "aborted",
+  ]),
+  report: z.string().optional(),
+  outcome: z.string().optional(),
+  error: z.string().optional(),
+});
+export type RoundView = z.infer<typeof roundSchema>;

@@ -221,7 +221,7 @@ export function RsiDashboardScreen({ theme, layout, navigation }: PluginScreenPr
       <RsiSectionTitle
         theme={theme}
         title="RSI Workflow"
-        subtitle="主会话只读取证 · 四族协作 · 共享 LLM Wiki"
+        subtitle="主会话只读取证 · Solver / Verifier 双图协作 · 共享 LLM Wiki"
         trailing={
           <RsiButton
             theme={theme}

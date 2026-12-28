@@ -1,53 +1,40 @@
 import { expect, it } from "vitest";
-import { AgentPool, parallel } from "../server/evolution/concurrency.js";
-import type { Family } from "../server/evolution/actors.js";
+import { AgentPool, globalLimit, limits, parallel } from "../server/evolution/concurrency.js";
 import {
   evolutionGuide,
   renderRsiClaudeMd,
 } from "../server/templates/claude-md.js";
 
-it("shares the total and family limits across projects without head-of-line blocking", async () => {
+it("shares 32 slots across projects and gives the next opportunity to the other organization", async () => {
   const pool = new AgentPool();
-  const active = { producers: 0, consumers: 0, schedulers: 0, verifiers: 0 };
-  const peak = { ...active };
-  let total = 0,
-    max = 0;
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
+  expect(limits).toEqual({ solver: 8, verifier: 4 });
+  expect(globalLimit).toBe(32);
+  const started: string[] = [];
+  let active = 0;
+  let peak = 0;
+  const release: (() => void)[] = [];
+  const solvers = Array.from({ length: 36 }, (_, i) =>
+    pool.run("solver", async () => {
+      started.push(`solver-${i}`);
+      peak = Math.max(peak, ++active);
+      if (i < 32) await new Promise<void>((resolve) => release.push(resolve));
+      active--;
+    })
+  );
+  const verifier = pool.run("verifier", async () => {
+    started.push("verifier");
+    peak = Math.max(peak, ++active);
+    active--;
   });
-  const submit = (family: Family) =>
-    pool.run(family, async () => {
-      peak[family] = Math.max(peak[family], ++active[family]);
-      max = Math.max(max, ++total);
-      await gate;
-      active[family]--;
-      total--;
-    });
-  const jobs = Array.from({ length: 2 }, () =>
-    ["producers", "schedulers", "verifiers", "consumers"].flatMap((f) =>
-      Array.from({ length: 20 }, () => submit(f as Family))
-    )
-  ).flat();
   await Promise.resolve();
-  expect(active).toEqual({
-    producers: 16,
-    schedulers: 4,
-    verifiers: 4,
-    consumers: 8,
-  });
-  release();
-  await Promise.all(jobs);
-  // Saturate consumers separately, without competing for the 32 shared slots.
-  await Promise.all(Array.from({ length: 24 }, () => submit("consumers")));
-  expect(peak).toEqual({
-    producers: 16,
-    consumers: 16,
-    schedulers: 4,
-    verifiers: 4,
-  });
-  expect(max).toBe(32);
-  expect(total).toBe(0);
+  expect(started).toHaveLength(32);
+  release.shift()!();
+  await verifier;
+  expect(started[32]).toBe("verifier");
+  release.forEach((done) => done());
+  await Promise.all(solvers);
+  expect(peak).toBe(32);
+  expect(active).toBe(0);
 });
 
 it("skips paused jobs, drains after resume and frees slots on failure", async () => {
@@ -55,13 +42,13 @@ it("skips paused jobs, drains after resume and frees slots on failure", async ()
   let ready = false;
   const events: string[] = [];
   const paused = pool.run(
-    "schedulers",
+    "solver",
     async () => events.push("resumed"),
     () => ready
   );
   await expect(
     parallel([0, 1, 2, 3, 4], async (i) =>
-      pool.run("schedulers", async () => {
+      pool.run("solver", async () => {
         if (i < 4) throw Error("failure");
         events.push("continued");
       })

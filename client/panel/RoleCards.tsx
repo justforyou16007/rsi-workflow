@@ -77,7 +77,7 @@ export function RoleCards({ workspaceId, root, theme, navigation }: Props) {
   return (
     <View style={{ gap: 8 }}>
       <Text style={{ color, fontWeight: "700" }}>
-        角色需求 · {cards.length}　{root}
+        待审批角色需求 · {cards.length}　{root}
       </Text>
       {message ? (
         <Text selectable style={{ color }}>

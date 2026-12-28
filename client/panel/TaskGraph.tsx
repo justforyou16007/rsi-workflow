@@ -1,69 +1,259 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { ScrollView } from "@getpaseo/plugin/client/ui";
 import { useRpc } from "@getpaseo/plugin/client";
-import { useState, useEffect } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { taskDetail, type TaskNode, type TaskTab } from "../../shared/rpc.js";
+import {
+  taskDetail,
+  type RoundView,
+  type TaskNode,
+  type TaskTab,
+} from "../../shared/rpc.js";
 import { RsiButton } from "../components/common.js";
+import {
+  families,
+  layoutArrows,
+  layoutTasks,
+  phases,
+  stages,
+  states,
+  taskCompletion,
+} from "./evolution-graph.js";
 
-const families = {
-  producers: "生产者",
-  schedulers: "调度者",
-  consumers: "消费者",
-  verifiers: "验证者",
-  merge: "合入队列",
-  integration: "集成测试",
-};
-const states = {
-  queued: "○ 排队",
-  preparing: "◐ 准备",
-  running: "● 执行中",
-  done: "✓ 完成",
-  failed: "! 异常",
-  skipped: "– 未合入",
+type Props = {
+  root: string;
+  theme: PluginTheme;
+  round: RoundView;
+  live: boolean;
 };
 const tabs = {
+  summary: "任务 · 完成 · 轨迹摘要",
   activity: "实时活动",
   changes: "代码变更",
-  task: "任务",
+  task: "原始任务",
   evidence: "证据",
 };
-type Props = { root: string; theme: PluginTheme };
-type Issue = {
-  id: string;
-  title: string;
-  priority: number;
-  closed: boolean;
-  markdown: string;
-};
-function Detail({ root, theme, node }: { node: TaskNode } & Props) {
-  const [tab, setTab] = useState<TaskTab>(
-    node.agentId ? "activity" : node.ended ? "evidence" : "task"
+const tabKeys = Object.keys(tabs) as TaskTab[];
+const prep = ["plan", "review", "edit", "execute"] as const;
+const row = { flexDirection: "row", flexWrap: "wrap", gap: 6 } as const;
+
+function RoundProgress({ round, theme }: Pick<Props, "round" | "theme">) {
+  const c = theme.colors;
+  const ink = { color: c.foreground };
+  const muted = { color: c.foregroundMuted, fontSize: 12 };
+  const heading = { ...ink, fontWeight: "700", fontSize: 15 } as const;
+  const arrow = (
+    <Text aria-hidden style={{ ...muted, textAlign: "center" }}>
+      ↓
+    </Text>
   );
-  const [text, setText] = useState("");
+  const { done, total, skipped } = taskCompletion(round.tasks);
+  const count = Math.floor((done * 100) / (total || 1));
+  const showPercent =
+    round.tasks.some((t) => t.stage === "decision") || round.phase === "closed";
+  function step(
+    stage: TaskNode["stage"],
+    family?: TaskNode["family"],
+    suffix?: string
+  ) {
+    const tasks = round.tasks.filter(
+      (t) => t.stage === stage && (!family || t.family === family)
+    );
+    const tally = taskCompletion(tasks);
+    const seen = [...new Set(tasks.map((t) => t.state))].map(
+      (state) => states[state]
+    );
+    const current = tasks.some(
+      (t) => t.state === "running" || t.state === "blocked"
+    );
+    return (
+      <View
+        style={{
+          padding: 7,
+          borderRadius: 6,
+          borderWidth: 1,
+          borderColor: current ? c.accent : c.border,
+          backgroundColor: c.surface1,
+          gap: 2,
+        }}
+      >
+        <Text style={ink}>
+          {stages[stage]}
+          {suffix ? ` · ${suffix}` : ""}
+        </Text>
+        <Text style={muted}>
+          {tasks.length
+            ? `${tally.done}/${tally.total} 完成${tally.skipped ? ` · ${tally.skipped} 跳过` : ""}\n${seen.join(" · ")}`
+            : "— 暂无记录"}
+        </Text>
+      </View>
+    );
+  }
+  return (
+    <View style={{ gap: 9 }}>
+      <Text accessibilityRole="header" style={heading}>
+        轮次流程
+      </Text>
+      <Text style={ink}>
+        第 {round.number} 轮 · {phases[round.phase]}
+      </Text>
+      <Text style={muted}>
+        已生成任务完成 {done}/{total}
+        {showPercent && total ? `（${count}%）` : ""} · {skipped}{" "}
+        项已跳过，不计入进度
+      </Text>
+      {!showPercent && (
+        <Text style={muted}>任务图仍在扩展，最终以轮次决策为准。</Text>
+      )}
+      {showPercent && total > 0 && (
+        <View
+          accessibilityRole="progressbar"
+          accessibilityLabel="任务完成率"
+          accessibilityValue={{ min: 0, max: total, now: done }}
+          style={{ height: 8, borderRadius: 4, backgroundColor: c.surface2 }}
+        >
+          <View
+            style={{
+              height: 8,
+              borderRadius: 4,
+              backgroundColor: c.accent,
+              width: `${(done * 100) / total}%`,
+            }}
+          />
+        </View>
+      )}
+      <View
+        style={{
+          padding: 9,
+          borderRadius: 8,
+          backgroundColor: c.surface0,
+          gap: 4,
+        }}
+      >
+        <Text style={{ ...ink, textAlign: "center" }}>固定基线 · 并行启动</Text>
+        <View style={{ flexDirection: "row", gap: 8 }}>
+          {(["solver", "verifier"] as const).map((family) => (
+            <View key={family} style={{ flex: 1, minWidth: 0, gap: 3 }}>
+              {arrow}
+              <Text style={{ ...heading, fontSize: 13 }}>
+                {families[family]}
+              </Text>
+              {prep.map((stage, i) => (
+                <View key={stage} style={{ gap: 3 }}>
+                  {i > 0 && arrow}
+                  {step(stage, family)}
+                </View>
+              ))}
+            </View>
+          ))}
+        </View>
+        {arrow}
+        {step("experiment", "solver", "Solver")}
+        {arrow}
+        {step("audit", "verifier", "Verifier")}
+        <View style={{ flexDirection: "row", gap: 8, alignItems: "stretch" }}>
+          <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+            <Text style={{ ...muted, textAlign: "center" }}>↓ 证据充分</Text>
+            <Text style={{ ...ink, textAlign: "center" }}>直接决策</Text>
+          </View>
+          <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+            <Text style={{ ...muted, textAlign: "center" }}>↓ 仅缺证时</Text>
+            {step("supplement", undefined, "按需")}
+          </View>
+        </View>
+        {arrow}
+        {step("decision")}
+        {arrow}
+        <Text style={{ ...ink, textAlign: "center" }}>
+          记录结果 · 有依据再开下一轮，否则空闲
+        </Text>
+      </View>
+    </View>
+  );
+}
+
+function DetailText({
+  root,
+  round,
+  theme,
+  node,
+  tab,
+  live,
+}: Props & { node: TaskNode; tab: TaskTab }) {
   const inspect = useRpc(taskDetail);
-  const { id, ended, agentId, state } = node;
+  const [text, setText] = useState<string>();
+  const [error, setError] = useState("");
+  const shouldPoll =
+    live &&
+    node.state === "running" &&
+    (tab === "summary" || tab === "activity" || tab === "changes");
+  const { id, state, agentId, ended } = node;
+  const number = round.number;
   useEffect(() => {
     let active = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    setText("读取中…");
     async function load() {
       try {
-        const result = await inspect({ projectRootPath: root, id, tab });
-        if (active) setText(result.text);
+        const result = await inspect({
+          projectRootPath: root,
+          round: number,
+          id,
+          tab,
+        });
+        if (active) {
+          setText(result.text);
+          setError("");
+        }
       } catch (e) {
-        if (active) setText(String(e));
+        if (active) setError(e instanceof Error ? e.message : String(e));
       }
-      if (active && !ended && (tab === "activity" || tab === "changes"))
-        timer = setTimeout(load, 3000);
+      if (active && shouldPoll) timer = setTimeout(load, 3000);
     }
     void load();
     return () => {
       active = false;
       clearTimeout(timer);
     };
-  }, [id, ended, agentId, state, root, tab, inspect]);
+  }, [root, number, id, tab, state, agentId, ended, shouldPoll, inspect]);
   const c = theme.colors;
+  const fields = [
+    ["任务", node.task],
+    ["完成情况", node.result],
+    ["追踪", node.trace],
+  ];
+  return (
+    <ScrollView nestedScrollEnabled style={{ maxHeight: 320 }}>
+      {error && (
+        <Text selectable style={{ color: c.statusDanger }}>
+          读取失败：{error}
+        </Text>
+      )}
+      <Text
+        selectable
+        style={{ fontSize: 12, lineHeight: 18, color: c.foreground }}
+      >
+        {text?.trim()
+          ? text
+          : tab === "summary" && (error || text !== undefined)
+            ? fields
+                .map(([label, value]) => `${label}\n${value || "暂无记录"}`)
+                .join("\n\n")
+            : error
+              ? "暂无可显示记录"
+              : text === undefined
+                ? "读取中…"
+                : "暂无记录"}
+      </Text>
+    </ScrollView>
+  );
+}
+
+function Detail({ node, ...props }: Props & { node: TaskNode }) {
+  const [tab, setTab] = useState<TaskTab>("summary");
+  const { theme } = props;
+  const c = theme.colors;
+  const labels = new Map(props.round.tasks.map((t) => [t.id, t.label]));
+  const name = (id: string) => labels.get(id) ?? `${id}（不在本轮）`;
   return (
     <View
       style={{
@@ -73,14 +263,29 @@ function Detail({ root, theme, node }: { node: TaskNode } & Props) {
         borderRadius: 8,
       }}
     >
-      <Text selectable style={{ color: c.foreground, fontSize: 12 }}>
+      <Text
+        accessibilityRole="header"
+        style={{ color: c.foreground, fontWeight: "700" }}
+      >
+        {node.label} · {states[node.state]}
+      </Text>
+      <Text selectable style={{ color: c.foregroundMuted, fontSize: 12 }}>
         {[
+          `${families[node.family]} · ${stages[node.stage]}`,
+          node.role,
           node.model,
-          agentId && `Agent ${agentId}`,
-          `版本 ${node.base}`,
-          node.plan,
-          node.cwd && `${ended ? "执行时目录" : "工作目录"} ${node.cwd}`,
-          ...node.issueIds,
+          node.agentId && `Agent ${node.agentId}`,
+          `基线 ${node.base}`,
+          node.commit && `提交 ${node.commit}`,
+          node.cwd && `工作目录 ${node.cwd}`,
+          `必需前提：${node.deps.map(name).join("、") || "无"}`,
+          ...(node.alternatives ?? []).map(
+            (group, i) =>
+              `备选组 ${i + 1}：${group.map(name).join(" ＋ ") || "无前提"}`
+          ),
+          node.sources?.length
+            ? `来源（不参与调度）：${node.sources.join("、")}`
+            : undefined,
         ]
           .filter(Boolean)
           .join("\n")}
@@ -90,8 +295,8 @@ function Detail({ root, theme, node }: { node: TaskNode } & Props) {
           {node.error}
         </Text>
       )}
-      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-        {(Object.keys(tabs) as TaskTab[]).map((k) => (
+      <View style={row}>
+        {tabKeys.map((k) => (
           <RsiButton
             key={k}
             theme={theme}
@@ -101,206 +306,309 @@ function Detail({ root, theme, node }: { node: TaskNode } & Props) {
           />
         ))}
       </View>
-      <ScrollView key={tab} nestedScrollEnabled style={{ maxHeight: 320 }}>
-        <Text
-          selectable
-          style={{ fontSize: 12, lineHeight: 18, color: c.foreground }}
-        >
-          {text || "暂无记录"}
-        </Text>
-      </ScrollView>
+      <DetailText key={tab} {...props} node={node} tab={tab} />
     </View>
   );
 }
 
-export function TaskGraph({
-  root,
-  theme,
-  tasks,
-  issues,
-}: Props & { tasks: TaskNode[]; issues: Issue[] }) {
-  const [selected, select] = useState("");
-  const [expanded, expand] = useState("");
-  const [history, showHistory] = useState(false);
-  const c = theme.colors;
-  const muted = { fontSize: 12, color: c.foregroundMuted };
-  const active = tasks.filter((t) => !t.ended);
-  const open = issues.filter((i) => !i.closed).length;
-  const heading = { color: c.foreground, fontWeight: "600" as const };
-  const liveIds = new Set(active.flatMap((n) => n.issueIds));
-  const groups = new Map<string, TaskNode[]>();
-  // A producer can be the source of several issues. Each plan keeps its own lane.
-  for (const n of tasks) {
-    for (const key of n.issueIds.length ? n.issueIds : [""]) {
-      if (
-        n.ended &&
-        !history &&
-        selected !== key + ":" + n.id &&
-        !liveIds.has(key)
-      )
-        continue;
-      if (!groups.has(key)) groups.set(key, []);
-      groups.get(key)!.push(n);
-    }
-  }
-  function lane(key: string, nodes: TaskNode[]) {
-    return nodes.map((n, i) => {
-      const seconds = Math.max(
-        0,
-        Math.floor(((n.ended ?? Date.now()) - n.started) / 1000)
-      );
-      const chosen = selected === key + ":" + n.id;
-      return (
-        <View key={n.id} style={{ gap: 4 }}>
-          {i > 0 && (
-            <Text style={muted}>
-              {n.family === "verifiers" &&
-              nodes[i - 1].family === "verifiers" &&
-              n.base === nodes[i - 1].base
-                ? "├ 并行"
-                : "↓"}
-            </Text>
-          )}
-          <Pressable
-            accessibilityRole="button"
-            accessibilityState={{ expanded: chosen }}
-            onPress={() => select(chosen ? "" : key + ":" + n.id)}
-            style={{
-              borderRadius: 8,
-              borderColor: chosen ? c.accent : c.border,
-              borderWidth: 1,
-              padding: 10,
-              gap: 5,
-              backgroundColor: chosen ? c.surface2 : c.surface1,
-            }}
-          >
-            <Text style={heading}>
-              {families[n.family]} · {n.label}
-              {n.role && !n.label.includes(n.role) ? ` · ${n.role}` : ""}
-            </Text>
-            <Text style={muted}>
-              {states[n.state]}　{Math.floor(seconds / 60)}:
-              {String(seconds % 60).padStart(2, "0")}　{n.base.slice(0, 8)}　
-              {chosen ? "收起 ▴" : "详情 ▾"}
-            </Text>
-          </Pressable>
-          {chosen && <Detail node={n} theme={theme} root={root} />}
-        </View>
-      );
-    });
-  }
-  const limits = { producers: 16, schedulers: 4, consumers: 16, verifiers: 4 };
-  const occupied = active.filter(
-    (t) => t.family in limits && t.state !== "queued"
+export function TaskGraph(props: Props) {
+  const { round, theme } = props;
+  const [selected, select] = useState<string>();
+  const [activeEdge, setActiveEdge] = useState<number>();
+  const [previewEdge, setPreviewEdge] = useState<number>();
+  const [table, setTable] = useState(false);
+  const [scope, setScope] = useState<"solver" | "verifier" | "all">("solver");
+  const graph = useMemo(
+    () =>
+      layoutTasks(
+        round.tasks.filter((t) => scope === "all" || t.family === scope)
+      ),
+    [scope, round.tasks]
   );
+  const { boxes, arrows, width, height, nodeX, nodeWidth } = useMemo(
+    () => layoutArrows(graph.ordered, graph.edges),
+    [graph]
+  );
+  const c = theme.colors;
+  const ink = { color: c.foreground };
+  const muted = { color: c.foregroundMuted, fontSize: 12 };
+  const name = (id: string) =>
+    graph.byId.get(id)?.label ??
+    round.tasks.find((t) => t.id === id)?.label ??
+    id;
+  const chosen = selected === undefined ? undefined : graph.byId.get(selected);
+  const highlighted = previewEdge ?? activeEdge;
+  const link =
+    highlighted === undefined ? undefined : arrows[highlighted]?.edge;
+  function relation(edge: (typeof arrows)[number]["edge"]) {
+    return `${name(edge.from)} → ${name(edge.to)} · ${edge.group ? `备选组 ${edge.group}` : "必需前提"}`;
+  }
+  function openNode(id: string) {
+    select(id);
+    setActiveEdge(undefined);
+    setPreviewEdge(undefined);
+  }
   return (
     <>
-      <Text style={heading}>
-        本项目活动 Agent {active.filter((n) => n.agentId).length}　开放 {open}
-        　已关闭 {issues.length - open}
-      </Text>
-      <Text style={muted}>
-        全局上限 32 · 本项目占用 {occupied.length}
-        {"\n"}
-        {(Object.keys(limits) as (keyof typeof limits)[])
-          .map(
-            (k) =>
-              `${families[k]} ${occupied.filter((n) => n.family === k).length}/${limits[k]}`
-          )
-          .join("　")}
-      </Text>
-      <Text style={muted}>
-        待合入{" "}
-        {
-          active.filter((t) => t.family === "merge" && t.state === "queued")
-            .length
-        }
-        　集成测试 {active.filter((t) => t.family === "integration").length}
-      </Text>
-      <RsiButton
-        theme={theme}
-        variant="secondary"
-        label={history ? "仅看活动任务链" : "显示近期任务（含异常）"}
-        onPress={() => {
-          showHistory(!history);
-          select("");
-        }}
-      />
-      {!groups.size && (
-        <Text style={muted}>暂无{history ? "任务记录" : "活动任务"}</Text>
-      )}
-      {[...groups].map(([id, nodes]) => {
-        const plans = [...new Set(nodes.map((n) => n.plan).filter(Boolean))];
-        const issue = issues.find((i) => i.id === id);
-        return (
-          <View key={id} style={{ gap: 6 }}>
-            <Text style={heading}>
-              {id
-                ? `${id.slice(0, 14)} · ${issue?.title ?? "问题处理"}`
-                : "取证扫描"}
-            </Text>
-            {lane(
-              id,
-              nodes.filter((n) => !n.plan && n.family !== "verifiers")
-            )}
-            {plans.map((plan) => (
-              <View
-                key={plan}
-                style={{
-                  borderLeftColor: c.border,
-                  borderLeftWidth: 2,
-                  paddingLeft: 10,
-                  gap: 4,
-                }}
-              >
-                <Text style={muted}>
-                  ↳ 方案 {plan?.split("/").pop()?.slice(0, 8)}
-                </Text>
-                {lane(
-                  id,
-                  nodes
-                    .filter((n) => n.plan === plan)
-                    .sort(
-                      (a, b) =>
-                        Number(a.family === "merge" && !!a.ended) -
-                        Number(b.family === "merge" && !!b.ended)
-                    )
-                )}
-              </View>
-            ))}
-            {lane(
-              id,
-              nodes.filter((n) => !n.plan && n.family === "verifiers")
-            )}
-          </View>
-        );
-      })}
-      <Text style={heading}>问题 · {issues.length}</Text>
-      {issues.map((i) => (
-        <View key={i.id} style={{ gap: 6 }}>
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => expand(expanded === i.id ? "" : i.id)}
-            style={{
-              paddingVertical: 8,
-              borderTopWidth: 1,
-              borderTopColor: c.border,
-            }}
-          >
-            <Text style={{ color: c.foreground }}>
-              {i.closed ? "✓ 已关闭" : "○ 开放"} · P{i.priority} · {i.title}
-            </Text>
-            <Text selectable style={muted}>
-              {i.id}
-            </Text>
-          </Pressable>
-          {expanded === i.id && (
-            <Text selectable style={muted}>
-              {i.markdown}
-            </Text>
-          )}
+      <RoundProgress round={round} theme={theme} />
+      <View style={{ gap: 8 }}>
+        <Text
+          accessibilityRole="header"
+          style={{ ...ink, fontSize: 15, fontWeight: "700" }}
+        >
+          任务依赖图
+        </Text>
+        <View style={row}>
+          {(["solver", "verifier", "all"] as const).map((k) => (
+            <RsiButton
+              theme={theme}
+              key={k}
+              label={
+                k === "all"
+                  ? "联合图"
+                  : k === "solver"
+                    ? "Solver 图"
+                    : "Verifier 图"
+              }
+              variant={scope === k ? "primary" : "secondary"}
+              onPress={() => {
+                setScope(k);
+                select(undefined);
+                setActiveEdge(undefined);
+                setPreviewEdge(undefined);
+              }}
+            />
+          ))}
         </View>
-      ))}
+        <Text style={muted}>
+          图例：实线为必需前提，虚线为备选前提（组内同时满足、组间任选）。箭头指向后续任务。可点连线或任务查看详情。
+        </Text>
+        {graph.cyclic && (
+          <Text selectable style={{ color: c.statusWarning }}>
+            部分依赖无法拓扑排序；仍显示已记录的连线。
+          </Text>
+        )}
+        {!boxes.length ? (
+          <Text style={muted}>暂无任务记录</Text>
+        ) : (
+          <>
+            <View style={row}>
+              <RsiButton
+                theme={theme}
+                variant="secondary"
+                label={table ? "切换到依赖图" : "切换到依赖表"}
+                onPress={() => setTable(!table)}
+              />
+            </View>
+            <ScrollView nestedScrollEnabled style={{ maxHeight: 365 }}>
+              {table ? (
+                graph.ordered.map((node) => (
+                  <View
+                    key={node.id}
+                    style={{
+                      paddingVertical: 5,
+                      gap: 4,
+                      borderBottomWidth: 1,
+                      borderColor: c.border,
+                    }}
+                  >
+                    <RsiButton
+                      theme={theme}
+                      label={`${node.label} · ${states[node.state]}`}
+                      variant={selected === node.id ? "primary" : "secondary"}
+                      onPress={() => openNode(node.id)}
+                    />
+                    <Text selectable style={muted}>
+                      {families[node.family]} · {stages[node.stage]}
+                      {"\n"}必需前提：{node.deps.map(name).join("、") || "无"}
+                      {(node.alternatives ?? []).map(
+                        (group, i) =>
+                          `\n备选组 ${i + 1}：${group.map(name).join(" ＋ ") || "无前提"}`
+                      )}
+                    </Text>
+                  </View>
+                ))
+              ) : (
+                <>
+                  <Text style={muted}>
+                    {link
+                      ? relation(link)
+                      : "将鼠标移到连线或用键盘聚焦，可查看依赖两端。"}
+                  </Text>
+                  <ScrollView
+                    horizontal
+                    nestedScrollEnabled
+                    style={{
+                      flexGrow: 0,
+                      borderWidth: 1,
+                      borderColor: c.border,
+                      borderRadius: 8,
+                      backgroundColor: c.surface0,
+                    }}
+                  >
+                    <View style={{ width, height }}>
+                      {arrows.map(({ edge, x, y1, y2, top, bottom }, i) => {
+                        const color =
+                          highlighted === i ||
+                          selected === edge.to ||
+                          selected === edge.from
+                            ? c.accent
+                            : c.foregroundMuted;
+                        const line = {
+                          position: "absolute",
+                          borderColor: color,
+                          borderStyle: edge.group ? "dashed" : "solid",
+                        } as const;
+                        return (
+                          <View
+                            key={i}
+                            pointerEvents="none"
+                            style={{
+                              position: "absolute",
+                              top: 0,
+                              left: 0,
+                              right: 0,
+                              bottom: 0,
+                            }}
+                          >
+                            <View
+                              style={{
+                                ...line,
+                                left: x,
+                                top,
+                                height: bottom - top,
+                                width: 0,
+                                borderLeftWidth: 2,
+                              }}
+                            />
+                            <View
+                              style={{
+                                ...line,
+                                left: nodeX + nodeWidth,
+                                top: y1,
+                                width: x - nodeX - nodeWidth,
+                                height: 0,
+                                borderTopWidth: 2,
+                              }}
+                            />
+                            <View
+                              style={{
+                                ...line,
+                                left: nodeX + nodeWidth + 4,
+                                top: y2,
+                                width: x - nodeX - nodeWidth - 4,
+                                height: 0,
+                                borderTopWidth: 2,
+                              }}
+                            />
+                            <View
+                              style={{
+                                position: "absolute",
+                                left: nodeX + nodeWidth + 3,
+                                top: y2 - 3,
+                                width: 7,
+                                height: 7,
+                                transform: [{ rotate: "225deg" }],
+                                borderTopWidth: 2,
+                                borderRightWidth: 2,
+                                borderColor: color,
+                              }}
+                            />
+                          </View>
+                        );
+                      })}
+                      {arrows.map(({ edge, x, top, bottom, y1, y2 }, i) => (
+                        <Pressable
+                          key={i}
+                          accessibilityRole="button"
+                          accessibilityLabel={relation(edge)}
+                          accessibilityState={{ selected: activeEdge === i }}
+                          onFocus={() => setPreviewEdge(i)}
+                          onBlur={() => setPreviewEdge(undefined)}
+                          onHoverIn={() => setPreviewEdge(i)}
+                          onHoverOut={() => setPreviewEdge(undefined)}
+                          onPress={() => {
+                            setActiveEdge(i);
+                            select(edge.to);
+                          }}
+                          style={{
+                            position: "absolute",
+                            left: x - 9,
+                            top:
+                              (top + bottom) / 2 -
+                              Math.max(24, bottom - top) / 2,
+                            width: 19,
+                            height: Math.max(24, bottom - top),
+                          }}
+                        >
+                          <View
+                            style={{
+                              position: "absolute",
+                              left: 9,
+                              top: y1 < y2 ? 1 : undefined,
+                              bottom: y1 > y2 ? 1 : undefined,
+                              width: 2,
+                            }}
+                          />
+                        </Pressable>
+                      ))}
+                      {boxes.map(({ task, top, height: boxHeight }) => (
+                        <Pressable
+                          key={task.id}
+                          accessibilityRole="button"
+                          accessibilityLabel={`${task.label} · ${families[task.family]} · ${stages[task.stage]} · ${states[task.state]}`}
+                          accessibilityState={{
+                            selected: selected === task.id,
+                          }}
+                          onPress={() => openNode(task.id)}
+                          style={{
+                            position: "absolute",
+                            left: nodeX,
+                            top,
+                            height: boxHeight,
+                            width: nodeWidth,
+                            paddingHorizontal: 8,
+                            justifyContent: "center",
+                            gap: 3,
+                            borderWidth: 1,
+                            borderRadius: 6,
+                            borderColor:
+                              selected === task.id ||
+                              link?.from === task.id ||
+                              link?.to === task.id
+                                ? c.accent
+                                : c.border,
+                            backgroundColor:
+                              selected === task.id ? c.surface2 : c.surface1,
+                          }}
+                        >
+                          <Text
+                            numberOfLines={1}
+                            style={{ ...ink, fontWeight: "600" }}
+                          >
+                            {task.label}
+                          </Text>
+                          <Text style={muted}>
+                            {families[task.family]} · {stages[task.stage]}
+                          </Text>
+                          <Text style={ink}>{states[task.state]}</Text>
+                        </Pressable>
+                      ))}
+                    </View>
+                  </ScrollView>
+                </>
+              )}
+            </ScrollView>
+          </>
+        )}
+        {chosen && (
+          <Detail
+            key={JSON.stringify([props.root, round.number, chosen.id])}
+            {...props}
+            node={chosen}
+          />
+        )}
+      </View>
     </>
   );
 }

@@ -44,7 +44,9 @@ describe("ProjectInstaller CLAUDE.md backup & overwrite", () => {
     expect(installedContent).toContain("## 元工作流");
     expect(installedContent).toContain(".rsi/evolution.json");
     expect(installedContent).toContain(".rsi/goals.md");
-    expect(installedContent).not.toMatch(/task\.md|rsi_launch_workflow|rsi_refresh_task/);
+    expect(installedContent).toContain('"validationRunsPerRound":1,"solverCount":8,"verifierCount":4');
+    expect(installedContent).toContain("supplementCommand");
+    expect(installedContent).not.toMatch(/task\.md|rsi_launch_workflow|rsi_refresh_task|\.rsi\/issues|producers,schedulers,consumers,verifiers/);
     expect(installedContent).toContain("## 角色工作约束");
     expect(installedContent).toContain("## 红线");
     expect(installedContent).toContain("除删除临时文件类的任何删除行为都必须用户授权");

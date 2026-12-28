@@ -233,3 +233,12 @@ export async function cleanupExperiment(dir: string, base: string) {
     throw new Error("实验目录中有额外引用");
   await rm(dir, { recursive: true });
 }
+
+export async function sameTree(root: string, left: string, right: string) {
+  const [a, b] = await Promise.all(
+    [left, right].map((oid) =>
+      git(root, "rev-parse", "--verify", "--end-of-options", `${oid}^{tree}`)
+    )
+  );
+  return a === b;
+}
